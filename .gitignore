@@ -1,0 +1,32 @@
+# Large datasets and generated experiment artifacts
+data/
+src/input/
+src/result/
+
+# Generated/temporary source variants
+src/program/**/modified/
+
+# Compiled binaries and objects
+*.o
+*.out
+*.a
+*.so
+*.dylib
+*.exe
+src/program/real/FLASH_BS_Viterbi_multithread
+src/program/real/FLASH_Viterbi_multithread
+src/program/real/FLASH_Viterbi_multithread_paral
+src/program/real/vanilla Viterbi
+src/program/simu/modified/*
+src/program/simu/*.workspace
+*.code-workspace
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Logs and editor state
+*.log
+.DS_Store
