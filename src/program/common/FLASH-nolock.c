@@ -6,21 +6,58 @@
 #include<float.h>
 #include<time.h>
 #include<pthread.h>
+#include<stdatomic.h>
+#include<sched.h>
+#include<stdalign.h>
 #include<sys/resource.h>
 
-//parameter set 
-#define K_STATE 2048
-#define T_STATE 50
+// Parameter set
+#define FLASH_DATA_MODE_SIMU 0
+#define FLASH_DATA_MODE_REAL 1
+
+#ifndef FLASH_DATA_MODE
+#define FLASH_DATA_MODE FLASH_DATA_MODE_SIMU
+#endif
+
+#ifndef K_STATE
+#define K_STATE 64
+#endif
+
+#ifndef obserRouteLEN
 #define obserRouteLEN 512
-#define MAX_THREADS 30
-const char data_path[] = "../../input/simu/";
+#endif
+
+#ifndef T_STATE
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+#define T_STATE obserRouteLEN
+#else
+#define T_STATE 50
+#endif
+#endif
+
+#ifndef MAX_THREADS
+#define MAX_THREADS 10
+#endif
+
+#ifndef DATA_PATH_LITERAL
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+#define DATA_PATH_LITERAL "../../input/real/"
+#else
+#define DATA_PATH_LITERAL "../../input/simu/"
+#endif
+#endif
+
+#ifndef DATA_SUFFIX_LITERAL
+#define DATA_SUFFIX_LITERAL "K64_T512_pA0.253_pB1.000_s26_rand"
+#endif
+
+const char data_path[] = DATA_PATH_LITERAL;
+const char data_suffix[] = DATA_SUFFIX_LITERAL;
+
+#define CACHE_LINE_SIZE 64
 
 typedef double ElementType;
 const ElementType ElementTypeNegMin = -DBL_MAX;
-typedef struct {
-    int L;
-    int R;
-} INTERVAL;
 
 typedef struct {
     ElementType Pi[K_STATE];
@@ -28,89 +65,95 @@ typedef struct {
     ElementType B[T_STATE][K_STATE];
     int Obroute[obserRouteLEN];
 
+    alignas(CACHE_LINE_SIZE) atomic_int Q[obserRouteLEN];
     int Ans[obserRouteLEN];
     int memory_bytes;
-    INTERVAL Q[obserRouteLEN];
 } VIT;
+
+static volatile alignas(CACHE_LINE_SIZE) atomic_int startPosH = ATOMIC_VAR_INIT(0);
+static volatile alignas(CACHE_LINE_SIZE) atomic_int startPosT = ATOMIC_VAR_INIT(0);
 
 typedef struct
 {
-    pthread_mutex_t lock;
-    pthread_cond_t  cond;
     pthread_t threads[MAX_THREADS];
-    int qH, qT;
-    int shutdown;
 } ThreadPool;
 
 VIT *vit;
 ThreadPool pool;
 
-char* getAddress(char *stype)
-{
-    static char path[200];
-    snprintf(path, sizeof(path), "%s%s_K2048_T512_pA1.000_pB1.000_s32_rand.txt", 
-             data_path ,stype);
-    return path;
+static void build_path(char *buffer, size_t size, const char *stype, const char *specific_file) {
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+    if (specific_file != NULL) {
+        snprintf(buffer, size, "%s%s", data_path, specific_file);
+    } else {
+        snprintf(buffer, size, "%s%s.txt", data_path, stype);
+    }
+#else
+    (void)specific_file;
+    snprintf(buffer, size, "%s%s_%s.txt", data_path, stype, data_suffix);
+#endif
 }
 
-void InitElement(VIT *vit,char *stype)
-{
-    int iLen, jLen;
-    if(strcmp(stype,"A") == 0)
-        iLen = K_STATE, jLen = K_STATE;
-    else if(strcmp(stype,"B") == 0)
-        iLen = K_STATE, jLen = T_STATE;
-    else if(strcmp(stype,"Pi") == 0)
-        iLen = K_STATE, jLen = -1;
-    else if(strcmp(stype,"ob") == 0)
-        iLen = obserRouteLEN, jLen = -1;
-    else perror("type error in void InitElement()");
-
-    char *path = getAddress(stype);
-
-    FILE *fpRead = fopen(path,"rb+");
-    if(fpRead == NULL) perror("Error opening file in void InitElement()");
-    
-    if(strcmp(stype,"ob") == 0)
-    {
-        for(int i = 0; i < iLen; ++i)
-            fscanf(fpRead, "%d", &(vit->Obroute[i]));
-        fclose(fpRead);
-        return;
+void InitElement(VIT *vit, const char *stype, const char *specific_file) {
+    char path[512];
+    build_path(path, sizeof(path), stype, specific_file);
+    FILE *fpRead = fopen(path, "r");
+    if (fpRead == NULL) {
+        fprintf(stderr, "[Error] Cannot open file: %s\n", path);
+        exit(1);
     }
 
-    for(int i = 0; i < iLen; ++i)
-    {
-        if(strcmp(stype,"Pi") == 0)
-            fscanf(fpRead, "%lf", &(vit->Pi[i]));
-        else for(int j = 0; j < jLen; ++j)
-        {
-            if(strcmp(stype,"A") == 0)
+    if (strcmp(stype, "Pi") == 0) {
+        for (int i = 0; i < K_STATE; ++i) fscanf(fpRead, "%lf", &(vit->Pi[i]));
+    } else if (strcmp(stype, "A") == 0) {
+        for (int i = 0; i < K_STATE; ++i)
+            for (int j = 0; j < K_STATE; ++j) {
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
                 fscanf(fpRead, "%lf", &(vit->A[j][i]));
-            else
-                fscanf(fpRead, "%lf", &(vit->B[j][i]));
-        }
+#else
+                fscanf(fpRead, "%lf", &(vit->A[j][i]));
+#endif
+            }
+    } else if (strcmp(stype, "B") == 0) {
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+        for (int t = 0; t < T_STATE; ++t)
+            for (int s = 0; s < K_STATE; ++s) fscanf(fpRead, "%lf", &(vit->B[t][s]));
+#else
+        for (int s = 0; s < K_STATE; ++s)
+            for (int t = 0; t < T_STATE; ++t) fscanf(fpRead, "%lf", &(vit->B[t][s]));
+#endif
+    } else if (strcmp(stype, "ob") == 0) {
+        for (int i = 0; i < obserRouteLEN; ++i) fscanf(fpRead, "%d", &(vit->Obroute[i]));
+    } else {
+        fprintf(stderr, "[Error] Unknown matrix type: %s\n", stype);
+        fclose(fpRead);
+        exit(1);
     }
     fclose(fpRead);
 }
 
-VIT* create_vit() {
+VIT* create_vit(const char *b_file) {
     VIT* vit = (VIT*)malloc(sizeof(VIT));
-    if(vit == NULL) perror("malloc failed in VIT* create_vit()");
+    if (vit == NULL) { perror("malloc failed"); exit(1); }
 
-    InitElement(vit,"A");
-    InitElement(vit,"B");
-    InitElement(vit,"Pi");
-    InitElement(vit,"ob");
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+    InitElement(vit, "Pi", "Pi.txt");
+    InitElement(vit, "A", "A.txt");
+    InitElement(vit, "B", b_file);
+    for (int i = 0; i < obserRouteLEN; ++i) vit->Obroute[i] = i;
+#else
+    (void)b_file;
+    InitElement(vit, "A", NULL);
+    InitElement(vit, "B", NULL);
+    InitElement(vit, "Pi", NULL);
+    InitElement(vit, "ob", NULL);
+#endif
 
-    for(register int i = 0; i < K_STATE; ++i)
-        vit->Pi[i] = log(vit->Pi[i]);
-    for(register int i = 0; i < K_STATE; ++i)
-        for(register int j = 0; j < K_STATE; ++j)
-        vit->A[i][j] = log(vit->A[i][j]);
-    for(register int i = 0; i < T_STATE; ++i)
-        for(register int j = 0; j < K_STATE; ++j)
-        vit->B[i][j] = log(vit->B[i][j]);
+    for (register int i = 0; i < K_STATE; ++i) vit->Pi[i] = log(vit->Pi[i]);
+    for (register int i = 0; i < K_STATE; ++i)
+        for (register int j = 0; j < K_STATE; ++j) vit->A[i][j] = log(vit->A[i][j]);
+    for (register int i = 0; i < T_STATE; ++i)
+        for (register int j = 0; j < K_STATE; ++j) vit->B[i][j] = log(vit->B[i][j]);
 
     return vit;
 }
@@ -270,64 +313,57 @@ void nvviter(int L, int R, int midpoint, ElementType T1[2][K_STATE], int T2[2][K
     vit->Ans[midpoint] = T2[cur][arg];
 }
 
+const int disdis = (1<<14)-1;
+
+static inline int transQ(int L,int R) {return (L<<14)|R;}
+
+static inline int transL(int q) {return q>>14;}
+
+static inline int transR(int q) {return q&disdis;}
+
 void *worker(void *arg)
 {
     ThreadPool* pool = (ThreadPool*)arg;
     ElementType T1[2][K_STATE];
     int T2[2][K_STATE];
+    
+    register int L, R, qH = 0, qT = 0;
     while(1)
     {
-        pthread_mutex_lock(&pool->lock);
-
-        while (pool->qH == pool->qT && !pool->shutdown)
-        {
-            pthread_cond_wait(&pool->cond, &pool->lock);
-        }
-
-        if (pool->shutdown)
-        {
-            pthread_mutex_unlock(&pool->lock);
+        qT = atomic_fetch_add(&startPosT,1);
+        
+        if(qT > obserRouteLEN-2)
             pthread_exit(NULL);
-        }
 
-        int L = vit->Q[++(pool->qT)].L, R = vit->Q[pool->qT].R;
-        if((pool->qT) == obserRouteLEN-2)
-            pool->shutdown = 1;
+        while (atomic_load(&vit->Q[qT]) == 0)
+            sched_yield();
 
-        pthread_mutex_unlock(&pool->lock);
+        int iQ = atomic_load(&vit->Q[qT]);
+        L = transL(iQ), R = transR(iQ);
 
         int mid = (L + R) >> 1;
         nvviter(L, R, mid, T1, T2);
 
-        if (R <= L + 1) {
-            pthread_cond_broadcast(&(pool->cond));
+        if (R <= L + 1)
             continue;
+
+        qH = atomic_fetch_add(&startPosH,1);
+        atomic_store(&vit->Q[qH], transQ(L,mid));
+        
+        if(R > mid + 1) {
+            qH = atomic_fetch_add(&startPosH,1);
+            atomic_store(&vit->Q[qH], transQ(mid+1, R));
         }
-
-        pthread_mutex_lock(&pool->lock);
-
-        vit->Q[++(pool->qH)].L = L, vit->Q[pool->qH].R = mid;
-        if(R > mid + 1)
-            vit->Q[++(pool->qH)].L = mid+1, vit->Q[pool->qH].R = R;
-        
-        pthread_mutex_unlock(&pool->lock);
-        
-        pthread_cond_broadcast(&(pool->cond));
     }
 }
 
 static inline void addQ(int *qH, int L, int R)
 {
-    vit->Q[++(*qH)].L = L;
-    vit->Q[*qH].R = R;
+    vit->Q[++(*qH)] = transQ(L, R);
 }
 
 static inline void ThreadPoolInit()
 {
-    pool.shutdown = 0;
-    pthread_mutex_init(&pool.lock, NULL);
-    pthread_cond_init(&pool.cond, NULL);
-
     for (int i = 0; i < MAX_THREADS; i++) {
         pthread_create(&pool.threads[i], NULL, worker, &pool);
     }
@@ -338,21 +374,20 @@ static inline void ThreadPoolDestory()
     for (int i = 0; i < MAX_THREADS; i++) {
         pthread_join(pool.threads[i], NULL);
     }
-
-    pthread_mutex_destroy(&pool.lock);
-    pthread_cond_destroy(&pool.cond);
 }
-
 
 void calc()
 {
     int N = MAX_THREADS;
+    
+    int qH = -1;
+
     if (N > 2 && obserRouteLEN >= N << 1)
     {
         int midpoint[N-1];
         ElementType T1[2][K_STATE];
         int T2[2][N - 1][K_STATE];
-
+        
         struct timespec time3 = {0, 0};
         struct timespec time4 = {0, 0};
         clock_gettime(CLOCK_REALTIME, &time3);
@@ -360,19 +395,26 @@ void calc()
         clock_gettime(CLOCK_REALTIME, &time4);
         printf("Fime: %lf \n", (time4.tv_sec - time3.tv_sec) + (time4.tv_nsec - time3.tv_nsec)*1e-9);
 
-        pool.qH = pool.qT = N-2;
-        addQ(&(pool.qH), 0, midpoint[0]);
+        qH = N-2;
+        
+        addQ(&qH, 0, midpoint[0]);
         for(register int i = 0; i+2 < N; ++i)
-            addQ(&(pool.qH), midpoint[i]+1, midpoint[i+1]);
-        addQ(&(pool.qH), midpoint[N-2]+1, obserRouteLEN-1);
+            addQ(&qH, midpoint[i]+1, midpoint[i+1]);
+        addQ(&qH, midpoint[N-2]+1, obserRouteLEN-1);
+
+        startPosT = ATOMIC_VAR_INIT(N-1);
 
     }
     else
-        pool.qH = pool.qT = -1,
-        addQ(&(pool.qH), 0, obserRouteLEN-1);
+    {
+        addQ(&qH, 0, obserRouteLEN-1);
+    }
+
+    startPosH = ATOMIC_VAR_INIT(qH+1);
     
     ThreadPoolInit();
     ThreadPoolDestory();
+
 }
 
 long long predict_memory() {
@@ -384,26 +426,36 @@ long long predict_memory() {
     vit_size += (long long)K_STATE * K_STATE * sizeof(ElementType);     // A 二维数组
     vit_size += (long long)T_STATE * K_STATE * sizeof(ElementType);     // B 二维数组
     vit_size += (long long)obserRouteLEN * sizeof(int);                 // Obroute 数组
+    
+    // Q 数组使用了 alignas(CACHE_LINE_SIZE)，前面可能会有最多 63 字节的填充以保证 64 字节对齐
+    vit_size = (vit_size + CACHE_LINE_SIZE - 1) & ~(CACHE_LINE_SIZE - 1); 
+    vit_size += (long long)obserRouteLEN * sizeof(atomic_int);          // Q 数组
+    
     vit_size += (long long)obserRouteLEN * sizeof(int);                 // Ans 数组
-    vit_size += (long long)obserRouteLEN * sizeof(INTERVAL);            // Q 数组
-    vit_size = (vit_size + 7) & ~7; // 8字节对齐
+    vit_size += sizeof(int);                                            // memory_bytes 变量
+    vit_size = (vit_size + 7) & ~7;                                     // 结构体末尾通常按最大标量类型(8字节)对齐
     predicted += vit_size;
 
-    // 2. 全局/BSS段：ThreadPool 结构体大小
-    long long pool_size = 0;
-    pool_size += sizeof(pthread_mutex_t);                               // lock
-    pool_size += sizeof(pthread_cond_t);                                // cond
-    pool_size += (long long)MAX_THREADS * sizeof(pthread_t);            // threads 数组
-    pool_size += 3 * sizeof(int);                                       // qH, qT, shutdown
-    pool_size = (pool_size + 7) & ~7; // 8字节对齐
-    predicted += pool_size;
+    // 2. 全局/BSS段：全局变量 vit 指针, pool 以及对齐的原子变量
+    long long global_size = 0;
+    global_size += sizeof(VIT*);                                        // 全局 vit 指针
+    global_size += (long long)MAX_THREADS * sizeof(pthread_t);          // pool 结构体中的 threads 数组
+    
+    // startPosH 和 startPosT 均独立使用了 alignas(CACHE_LINE_SIZE)
+    // 它们不仅占用 4 字节的 atomic_int，在内存布局中通常会被填充隔开，避免伪共享 (False Sharing)
+    global_size = (global_size + CACHE_LINE_SIZE - 1) & ~(CACHE_LINE_SIZE - 1);
+    global_size += sizeof(atomic_int);                                  // startPosH
+    global_size = (global_size + CACHE_LINE_SIZE - 1) & ~(CACHE_LINE_SIZE - 1);
+    global_size += sizeof(atomic_int);                                  // startPosT
+    predicted += global_size;
 
     // 3. 主线程栈内存：calc() 函数中的 VLA (变长数组) 开销
     long long main_stack = 0;
     if (MAX_THREADS > 2 && obserRouteLEN >= (MAX_THREADS << 1)) {
-        main_stack += (MAX_THREADS - 1) * sizeof(int);                  // midpoint 数组
+        int N = MAX_THREADS;
+        main_stack += (N - 1) * sizeof(int);                            // midpoint 数组
         main_stack += 2 * K_STATE * sizeof(ElementType);                // T1 数组
-        main_stack += 2 * (MAX_THREADS - 1) * K_STATE * sizeof(int);    // T2 数组
+        main_stack += 2 * (N - 1) * K_STATE * sizeof(int);              // T2 数组
     }
     predicted += main_stack;
 
@@ -411,16 +463,21 @@ long long predict_memory() {
     long long worker_stacks = MAX_THREADS * (2 * K_STATE * sizeof(ElementType) + 2 * K_STATE * sizeof(int));
     predicted += worker_stacks;
 
-    // 5. OS 及库函数基础环境开销估算 (libc, libpthread 等)
+    // 5. OS 及库函数基础环境开销估算 (libc, 进程加载等)
+    // 注意：在实际的 Linux 环境中，pthread_create 默认会为每个线程分配较大的虚拟栈空间（通常是 2MB 或 8MB）。
+    // 此处保留您示例中的常数项，代表纯业务之外的运行时基础开销预估。
     long long os_overhead = 2500 * 1024; // 约 2.5 MB
     predicted += os_overhead;
 
     return predicted;
 }
 
-int main()
-{
-    vit = create_vit();
+int main(int argc, char *argv[]) {
+    const char *target_file = (argc > 1) ? argv[1] : NULL;
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+    if (target_file == NULL) target_file = "DR1_MJSW0_SA1_B.txt";
+#endif
+    vit = create_vit(target_file);
     struct timespec time1 = {0, 0};
     struct timespec time2 = {0, 0};
     clock_gettime(CLOCK_REALTIME, &time1);

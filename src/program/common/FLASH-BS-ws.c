@@ -15,26 +15,57 @@
     #include <immintrin.h>
 #endif
 
-// Parameter set 
-#define K_STATE 512
-#define T_STATE 50
+// Parameter set
+#define FLASH_DATA_MODE_SIMU 0
+#define FLASH_DATA_MODE_REAL 1
+
+#ifndef FLASH_DATA_MODE
+#define FLASH_DATA_MODE FLASH_DATA_MODE_SIMU
+#endif
+
+#ifndef K_STATE
+#define K_STATE 64
+#endif
+
+#ifndef obserRouteLEN
 #define obserRouteLEN 512
-#define MAX_THREADS 25
-const int BeamSearchWidth = 512;
-const char data_path[] = "../../input/simu/";
+#endif
 
-char* getAddress(char *stype)
-{
-    static char path[200];
-    snprintf(path, sizeof(path), "%s%s_K512_T512_pA0.253_pB1.000_s26_rand.txt", 
-             data_path ,stype);
-    return path;
-}
+#ifndef T_STATE
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+#define T_STATE obserRouteLEN
+#else
+#define T_STATE 50
+#endif
+#endif
 
-// Sliding Window parameters
-#define SW_WARM_UP 30
-#define SW_LOOK_AHEAD 30
+#ifndef MAX_THREADS
+#define MAX_THREADS 10
+#endif
 
+#ifndef ENABLE_STATS
+#define ENABLE_STATS 1
+#endif
+
+#ifndef DATA_PATH_LITERAL
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+#define DATA_PATH_LITERAL "../../input/real/"
+#else
+#define DATA_PATH_LITERAL "../../input/simu/"
+#endif
+#endif
+
+#ifndef DATA_SUFFIX_LITERAL
+#define DATA_SUFFIX_LITERAL "K64_T512_pA0.253_pB1.000_s26_rand"
+#endif
+
+#ifndef BEAM_SEARCH_WIDTH
+#define BEAM_SEARCH_WIDTH K_STATE
+#endif
+
+const int BeamSearchWidth = BEAM_SEARCH_WIDTH;
+const char data_path[] = DATA_PATH_LITERAL;
+const char data_suffix[] = DATA_SUFFIX_LITERAL;
 #define CACHE_LINE_SIZE 64
 
 // Work-Stealing Deque 配置 (容量必须是 2 的幂)
@@ -72,6 +103,52 @@ VIT *vit;
 WSDeque deques[MAX_THREADS];
 WorkerContext workers[MAX_THREADS];
 alignas(CACHE_LINE_SIZE) atomic_int active_threads;
+
+#if ENABLE_STATS
+typedef struct {
+    long long tasks_done;
+    long long steal_attempts;
+    long long steal_successes;
+    long long idle_loops;
+    double active_time;
+} SchedulerStats;
+
+SchedulerStats scheduler_stats[MAX_THREADS];
+
+static inline double elapsed_seconds(struct timespec start, struct timespec end) {
+    return (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) * 1e-9;
+}
+
+static void reset_scheduler_stats(void) {
+    for (int i = 0; i < MAX_THREADS; ++i) {
+        scheduler_stats[i].tasks_done = 0;
+        scheduler_stats[i].steal_attempts = 0;
+        scheduler_stats[i].steal_successes = 0;
+        scheduler_stats[i].idle_loops = 0;
+        scheduler_stats[i].active_time = 0.0;
+    }
+}
+
+static void print_scheduler_stats(double task_stage_time) {
+    long long steal_attempts = 0, steal_successes = 0, idle_loops = 0;
+    for (int i = 0; i < MAX_THREADS; ++i) {
+        steal_attempts += scheduler_stats[i].steal_attempts;
+        steal_successes += scheduler_stats[i].steal_successes;
+        idle_loops += scheduler_stats[i].idle_loops;
+    }
+
+    printf("task_stage_time: %lf\n", task_stage_time);
+    printf("tasks_per_thread: [");
+    for (int i = 0; i < MAX_THREADS; ++i) printf("%lld ", scheduler_stats[i].tasks_done);
+    puts("]");
+    printf("steal_attempts: %lld\n", steal_attempts);
+    printf("steal_successes: %lld\n", steal_successes);
+    printf("idle_loops: %lld\n", idle_loops);
+    printf("active_time_per_thread: [");
+    for (int i = 0; i < MAX_THREADS; ++i) printf("%lf ", scheduler_stats[i].active_time);
+    puts("]");
+}
+#endif
 
 const int disdis = (1<<14)-1;
 static inline int transQ(int L, int R) { return (L<<14) | R; }
@@ -256,57 +333,70 @@ static inline int steal(WSDeque *q) {
     return -1; 
 }
 
-void InitElement(VIT *vit,char *stype)
-{
-    int iLen, jLen;
-    if(strcmp(stype,"A") == 0) iLen = K_STATE, jLen = K_STATE;
-    else if(strcmp(stype,"B") == 0) iLen = K_STATE, jLen = T_STATE;
-    else if(strcmp(stype,"Pi") == 0) iLen = K_STATE, jLen = -1;
-    else if(strcmp(stype,"ob") == 0) iLen = obserRouteLEN, jLen = -1;
-    else perror("type error in void InitElement()");
-
-    char *path = getAddress(stype);
-
-    FILE *fpRead = fopen(path,"rb+");
-    if(fpRead == NULL) perror("Error opening file in void InitElement()");
-    
-    if(strcmp(stype,"ob") == 0)
-    {
-        for(int i = 0; i < iLen; ++i)
-            fscanf(fpRead, "%d", &(vit->Obroute[i]));
-        fclose(fpRead);
-        return;
+static void build_path(char *buffer, size_t size, const char *stype, const char *specific_file) {
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+    if (specific_file != NULL) {
+        snprintf(buffer, size, "%s%s", data_path, specific_file);
+    } else {
+        snprintf(buffer, size, "%s%s.txt", data_path, stype);
     }
+#else
+    (void)specific_file;
+    snprintf(buffer, size, "%s%s_%s.txt", data_path, stype, data_suffix);
+#endif
+}
 
-    for(int i = 0; i < iLen; ++i)
-    {
-        if(strcmp(stype,"Pi") == 0)
-            fscanf(fpRead, "%lf", &(vit->Pi[i]));
-        else for(int j = 0; j < jLen; ++j)
-        {
-            if(strcmp(stype,"A") == 0)
-                fscanf(fpRead, "%lf", &(vit->A[j][i]));
-            else
-                fscanf(fpRead, "%lf", &(vit->B[j][i]));
-        }
+void InitElement(VIT *vit, const char *stype, const char *specific_file) {
+    char path[512];
+    build_path(path, sizeof(path), stype, specific_file);
+    FILE *fpRead = fopen(path, "r");
+    if (fpRead == NULL) { fprintf(stderr, "[Error] Cannot open file: %s\n", path); exit(1); }
+    if (strcmp(stype, "Pi") == 0) {
+        for (int i = 0; i < K_STATE; ++i) fscanf(fpRead, "%lf", &(vit->Pi[i]));
+    } else if (strcmp(stype, "A") == 0) {
+        for (int i = 0; i < K_STATE; ++i)
+            for (int j = 0; j < K_STATE; ++j) fscanf(fpRead, "%lf", &(vit->A[j][i]));
+    } else if (strcmp(stype, "B") == 0) {
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+        for (int t = 0; t < T_STATE; ++t)
+            for (int s = 0; s < K_STATE; ++s) fscanf(fpRead, "%lf", &(vit->B[t][s]));
+#else
+        for (int s = 0; s < K_STATE; ++s)
+            for (int t = 0; t < T_STATE; ++t) fscanf(fpRead, "%lf", &(vit->B[t][s]));
+#endif
+    } else if (strcmp(stype, "ob") == 0) {
+        for (int i = 0; i < obserRouteLEN; ++i) fscanf(fpRead, "%d", &(vit->Obroute[i]));
+    } else {
+        fprintf(stderr, "[Error] Unknown matrix type: %s\n", stype); fclose(fpRead); exit(1);
     }
     fclose(fpRead);
 }
 
-VIT* create_vit() {
+VIT* create_vit(const char *b_file) {
     VIT* vit = (VIT*)malloc(sizeof(VIT));
-    if(vit == NULL) perror("malloc failed in VIT* create_vit()");
+    if (vit == NULL) { perror("malloc failed"); exit(1); }
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+    InitElement(vit, "Pi", "Pi.txt");
+    InitElement(vit, "A", "A.txt");
+    InitElement(vit, "B", b_file);
+    for (int i = 0; i < obserRouteLEN; ++i) vit->Obroute[i] = i;
+#else
+    (void)b_file;
+    InitElement(vit, "A", NULL);
+    InitElement(vit, "B", NULL);
+    InitElement(vit, "Pi", NULL);
+    InitElement(vit, "ob", NULL);
+#endif
 
-    InitElement(vit,"A");
-    InitElement(vit,"B");
-    InitElement(vit,"Pi");
-    InitElement(vit,"ob");
+#ifdef FLASH_HAS_ATOMIC_Q
+    for (int i = 0; i < obserRouteLEN; ++i) atomic_init(&vit->Q[i], 0);
+#endif
 
-    for(register int i = 0; i < K_STATE; ++i) vit->Pi[i] = log(vit->Pi[i]);
-    for(register int i = 0; i < K_STATE; ++i)
-        for(register int j = 0; j < K_STATE; ++j) vit->A[i][j] = log(vit->A[i][j]);
-    for(register int i = 0; i < T_STATE; ++i)
-        for(register int j = 0; j < K_STATE; ++j) vit->B[i][j] = log(vit->B[i][j]);
+    for (register int i = 0; i < K_STATE; ++i) vit->Pi[i] = log(vit->Pi[i]);
+    for (register int i = 0; i < K_STATE; ++i)
+        for (register int j = 0; j < K_STATE; ++j) vit->A[i][j] = log(vit->A[i][j]);
+    for (register int i = 0; i < T_STATE; ++i)
+        for (register int j = 0; j < K_STATE; ++j) vit->B[i][j] = log(vit->B[i][j]);
 
     return vit;
 }
@@ -323,6 +413,111 @@ static inline void printAns(VIT *vit)
         printf("%d ",vit->Ans[i]);
     puts("]");
     printf("memory: %d\n",vit->memory_bytes);
+}
+
+void nvviterNdivide(int L, int R, int *N, int *midpoint, element H[2][(*N)-1][BeamSearchWidth+1])
+{
+    int T = vit->Obroute[L];
+    int gap_length = (R - L) / (*N), gap_extra = (R - L) % (*N);
+    midpoint[0] = L + gap_length;
+    if(gap_extra) --gap_extra, ++midpoint[0];
+    for(register int i = 1; i+1 < (*N); ++i)
+    {
+        midpoint[i] = midpoint[i-1] + gap_length;
+        if(gap_extra) --gap_extra, ++midpoint[i];
+    }
+
+    for(register int i = 0; i+1 < (*N); ++i)
+        initial_heap_element(H[0][i]);
+
+    if(L == 0)
+    {
+        element *Hpre;
+        ElementType tmp;
+        for(register int i = 0; i < K_STATE; ++i)
+        {
+            tmp = (vit->Pi[i]) + (vit->B[T][i]);
+            for(register int j = 0; j+1 < (*N); ++j)
+                Hpre = H[0][j],
+                generate_state_heap(tmp, i, &Hpre, -1);
+        }
+    }
+    else
+    {
+        element *Hpre;
+        ElementType tmp;
+        register int state = vit->Ans[L-1];
+        for(register int i = 0; i < K_STATE; ++i)
+        {
+            tmp = (vit->A[i][state]) + (vit->B[T][i]);
+            for(register int j = 0; j+1 < (*N); ++j)
+                Hpre = H[0][j],
+                generate_state_heap(tmp, i, &Hpre, -1);
+        }
+    }
+
+    register ElementType score, tmp, ktmp;
+    register int arg, cur = 0;
+    for(register int j = L+1, p = -1; j <= R; ++j)
+    {
+        T = vit->Obroute[j];
+        
+        while(p+2 < (*N) && j > midpoint[p+1]+1) ++p;
+
+        for(register int i = 0; i+1 < (*N); ++i)
+            initial_heap_element(H[cur^1][i]);
+
+        for(register int i = 0; i < K_STATE; ++i)
+        {
+            score = ElementTypeNegMin; arg = -1; tmp = (vit->B[T][i]);
+            for(register int k = 0; k < BeamSearchWidth; ++k)
+            {
+                int preState = H[cur][1][k+1].State;
+                ktmp = tmp + H[cur][1][k+1].Value + (vit->A[i][preState]);
+                if(ktmp > score)
+                    arg = k, score = ktmp;
+            }
+            
+            element *Hpre;
+            for(register int k = 0; k <=p; ++k)
+            {
+                Hpre = H[cur^1][k];
+                generate_state_heap(score, i, &Hpre, H[cur][k][arg+1].T3_State);
+            }
+            for(register int k = p+1; k+1 < (*N); ++k)
+            {
+                Hpre = H[cur^1][k];
+                generate_state_heap(score, i, &Hpre, H[cur][k][arg+1].State);
+            }
+        }
+
+        cur ^= 1;
+    }
+
+    if(L == 0 && R == obserRouteLEN-1)
+    {
+        score = H[cur][1][1].Value; arg = 0;
+        for(register int i = BeamSearchWidth / 2+1; i < BeamSearchWidth; ++i)
+        {
+            if(H[cur][1][i+1].Value > score)
+                arg = i, score = H[cur][1][i+1].Value;
+        }
+
+        vit->Ans[R] = H[cur][1][arg+1].State;
+        for(register int i = 0; i+1 < (*N); ++i)
+        {
+            vit->Ans[midpoint[i]] = H[cur][i][arg+1].T3_State;
+        }
+    }
+    else
+    {
+        element *Hcur; arg = vit->Ans[R];
+        for(register int i = 0; i+1 < (*N); ++i)
+        {
+            Hcur = H[cur][i];
+            vit->Ans[midpoint[i]] = Find_T3_State(&Hcur,arg);
+        }
+    }
 }
 
 void nvviter(int L, int R, int midpoint, element H[2][BeamSearchWidth+1])
@@ -398,120 +593,15 @@ void nvviter(int L, int R, int midpoint, element H[2][BeamSearchWidth+1])
     }
 }
 
-// 2. 滑动窗口边界探测线程 (利用代码一原生的 Beam Search / Min-heap 特性)
-typedef struct {
-    int target_idx;
-} SW_Task;
-
-void* sw_worker(void* arg) {
-    SW_Task* task = (SW_Task*)arg;
-    int target = task->target_idx;
-    
-    int L = target - SW_WARM_UP;
-    if (L < 0) L = 0;
-    
-    int R = target + SW_LOOK_AHEAD;
-    if (R >= obserRouteLEN) R = obserRouteLEN - 1;
-
-    element H[2][BeamSearchWidth+1];
-    int T_obs = vit->Obroute[L];
-    int cur = 0;
-
-    initial_heap_element(H[0]);
-
-    if (L == 0) {
-        element *Hpre = H[0];
-        ElementType tmp;
-        for (register int i = 0; i < K_STATE; ++i) {
-            tmp = (vit->Pi[i]) + (vit->B[T_obs][i]);
-            generate_state_heap(tmp, i, &Hpre, -1);
-        }
-    } else {
-        element *Hpre = H[0];
-        ElementType tmp;
-        for (register int i = 0; i < K_STATE; ++i) {
-            tmp = (vit->B[T_obs][i]); // 若非零点起始，则假定均匀分布
-            generate_state_heap(tmp, i, &Hpre, -1);
-        }
-    }
-
-    register ElementType score, tmp, ktmp;
-    register int arg_max;
-    int current_idx = L + 1;
-
-    while (current_idx < obserRouteLEN) {
-        T_obs = vit->Obroute[current_idx];
-        initial_heap_element(H[cur^1]);
-
-        for (register int i = 0; i < K_STATE; ++i) {
-            score = ElementTypeNegMin; arg_max = -1; tmp = (vit->B[T_obs][i]);
-            
-            for (register int k = 0; k < BeamSearchWidth; ++k) {
-                int preState = H[cur][k+1].State;
-                ktmp = tmp + H[cur][k+1].Value + (vit->A[i][preState]);
-                if (ktmp > score) {
-                    arg_max = k;
-                    score = ktmp;
-                }
-            }
-            
-            element *Hcur = H[cur^1];
-            // 与 nvviter 原有逻辑保持一致：继承或者赋予新的 T3_State
-            int pass_T3_State = (current_idx > target + 1) ? H[cur][arg_max+1].T3_State : H[cur][arg_max+1].State;
-            generate_state_heap(score, i, &Hcur, pass_T3_State);
-        }
-
-        cur ^= 1;
-
-        // 越过 Look-ahead 最小距离后，检查 Beam 内部元素是否收敛于同一 Target
-        if (current_idx >= target + SW_LOOK_AHEAD) {
-            int converged = 1;
-            int total_elements = H[cur][0].Value;
-            if (total_elements > 0) {
-                int first_traceback = H[cur][1].T3_State;
-                for (int i = 2; i <= total_elements; ++i) {
-                    if (H[cur][i].T3_State != first_traceback) {
-                        converged = 0;
-                        break;
-                    }
-                }
-                
-                // 完全收敛则提前斩断，写入全局结果并退出
-                if (converged && first_traceback != -1) {
-                    vit->Ans[target] = first_traceback;
-                    return NULL;
-                }
-            }
-        }
-        current_idx++;
-    }
-
-    // 极其罕见的不收敛情况 (走到尽头)：采用回退机制 (与 Code1 nvviter 机制一致)
-    score = H[cur][1].Value; 
-    arg_max = 0;
-    for (register int i = BeamSearchWidth / 2 + 1; i < BeamSearchWidth; ++i) {
-        if (H[cur][i+1].Value > score) {
-            arg_max = i; 
-            score = H[cur][i+1].Value;
-        }
-    }
-
-    if (current_idx - 1 == obserRouteLEN - 1) {
-        vit->Ans[obserRouteLEN - 1] = H[cur][arg_max+1].State;
-    }
-    if (target < obserRouteLEN - 1) {
-        vit->Ans[target] = H[cur][arg_max+1].T3_State;
-    }
-    
-    return NULL;
-}
-
 void *worker(void *arg) {
     WorkerContext *ctx = (WorkerContext*)arg;
     int my_id = ctx->thread_id;
     
     element H[2][BeamSearchWidth+1];
     int is_active = 1;
+#if ENABLE_STATS
+    struct timespec active_start, active_end;
+#endif
 
     while (1) {
         // 先尝试从自己的本地队列底部弹出任务 (无锁，速度极快)
@@ -521,8 +611,16 @@ void *worker(void *arg) {
         if (task == -1) {
             for (int i = 1; i < MAX_THREADS; ++i) {
                 int victim = (my_id + i) % MAX_THREADS;
+#if ENABLE_STATS
+                scheduler_stats[my_id].steal_attempts++;
+#endif
                 task = steal(&deques[victim]);
-                if (task != -1) break; // 偷到了，马上开工
+                if (task != -1) {
+#if ENABLE_STATS
+                    scheduler_stats[my_id].steal_successes++;
+#endif
+                    break;
+                } // 偷到了，马上开工
             }
         }
 
@@ -535,7 +633,15 @@ void *worker(void *arg) {
 
             int L = transL(task), R = transR(task);
             int mid = (L + R) >> 1;
+#if ENABLE_STATS
+            clock_gettime(CLOCK_REALTIME, &active_start);
+#endif
             nvviter(L, R, mid, H);
+#if ENABLE_STATS
+            clock_gettime(CLOCK_REALTIME, &active_end);
+            scheduler_stats[my_id].tasks_done++;
+            scheduler_stats[my_id].active_time += elapsed_seconds(active_start, active_end);
+#endif
 
             if (R <= L + 1) continue;
 
@@ -556,6 +662,9 @@ void *worker(void *arg) {
                 break;
             }
 
+#if ENABLE_STATS
+            scheduler_stats[my_id].idle_loops++;
+#endif
             // 轻量级流水线暂停
             #if defined(__x86_64__) || defined(__i386__)
                 _mm_pause();
@@ -573,6 +682,9 @@ void calc() {
     int N = MAX_THREADS;
     
     atomic_init(&active_threads, MAX_THREADS);
+#if ENABLE_STATS
+    reset_scheduler_stats();
+#endif
     for (int i = 0; i < MAX_THREADS; i++) {
         atomic_init(&deques[i].top, 0);
         atomic_init(&deques[i].bottom, 0);
@@ -580,41 +692,16 @@ void calc() {
     }
 
     if (N > 2 && obserRouteLEN >= N << 1) {
-        int midpoint[N];
+        int midpoint[N-1];
+        element H[2][N-1][BeamSearchWidth+1];
+        
         struct timespec time3 = {0, 0}, time4 = {0, 0};
         clock_gettime(CLOCK_REALTIME, &time3);
-        
-        // 1. 均匀划分断点，保证负载均衡
-        int gap_length = (obserRouteLEN - 1) / N;
-        int gap_extra = (obserRouteLEN - 1) % N;
-        midpoint[0] = gap_length;
-        if(gap_extra) { --gap_extra; ++midpoint[0]; }
-        for(int i = 1; i + 1 < N; ++i) {
-            midpoint[i] = midpoint[i-1] + gap_length;
-            if(gap_extra) { --gap_extra; ++midpoint[i]; }
-        }
-        if(midpoint[N-2] + SW_LOOK_AHEAD < obserRouteLEN - 1)
-            midpoint[N-1] = obserRouteLEN - 1;
-        else
-            N--;
-
-        // 2. 并行派发 N 个线程进行滑动窗口计算，破译锚点
-        pthread_t sw_threads[N];
-        SW_Task sw_tasks[N];
-        for(int i = 0; i < N; ++i) {
-            sw_tasks[i].target_idx = midpoint[i];
-            pthread_create(&sw_threads[i], NULL, sw_worker, &sw_tasks[i]);
-        }
-        
-        // 主线程等待所有滑动窗口线程完成边界破译
-        for(int i = 0; i < N; ++i) {
-            pthread_join(sw_threads[i], NULL);
-        }
-
+        nvviterNdivide(0, obserRouteLEN-1, &N, midpoint, H);
         clock_gettime(CLOCK_REALTIME, &time4);
         printf("Fime: %lf \n", (time4.tv_sec - time3.tv_sec) + (time4.tv_nsec - time3.tv_nsec)*1e-9);
 
-        // 3. 将计算好边界的确切分段塞进对应线程的私有队列里，触发 Work-Stealing
+        // 初始化分布：精准地将切分后的初始任务塞进对应线程的私有队列里
         push_bottom(&deques[0], transQ(0, midpoint[0]));
         for(register int i = 0; i + 2 < N; ++i) {
             push_bottom(&deques[i + 1], transQ(midpoint[i] + 1, midpoint[i + 1]));
@@ -625,13 +712,22 @@ void calc() {
     }
 
     // 启动多线程
+#if ENABLE_STATS
+    struct timespec task_time_start, task_time_end;
+    clock_gettime(CLOCK_REALTIME, &task_time_start);
+#endif
     for (int i = 0; i < MAX_THREADS; i++) {
         pthread_create(&workers[i].thread, NULL, worker, &workers[i]);
     }
     for (int i = 0; i < MAX_THREADS; i++) {
         pthread_join(workers[i].thread, NULL);
     }
+#if ENABLE_STATS
+    clock_gettime(CLOCK_REALTIME, &task_time_end);
+    print_scheduler_stats(elapsed_seconds(task_time_start, task_time_end));
+#endif
 }
+
 
 long long predict_memory() {
     long long predicted = 0;
@@ -644,7 +740,7 @@ long long predict_memory() {
     vit_size += (long long)obserRouteLEN * sizeof(int);                 // Obroute 数组
     vit_size += (long long)obserRouteLEN * sizeof(int);                 // Ans 数组
     vit_size += sizeof(int);                                            // memory_bytes 变量
-    vit_size = (vit_size + 7) & ~7;                                     // 8字节对齐
+    vit_size = (vit_size + 7) & ~7;                                     // 结构体 8 字节对齐
     predicted += vit_size;
 
     // 2. 全局/BSS段：Lock-free 数据结构与线程池控制块
@@ -654,53 +750,59 @@ long long predict_memory() {
     long long single_deque_size = 0;
     single_deque_size += CACHE_LINE_SIZE;                               // top (alignas 64)
     single_deque_size += CACHE_LINE_SIZE;                               // bottom (alignas 64)
-    single_deque_size += (long long)WS_Q_SIZE * sizeof(atomic_int);     // tasks 数组
+    single_deque_size += (long long)WS_Q_SIZE * sizeof(atomic_int);     // tasks 数组 (1024 * 4 = 4096 字节)
     single_deque_size += CACHE_LINE_SIZE;                               // 尾部防伪共享的 padding
-    // 整体按缓存行大小对齐 (向上取整)
+    // 整体按缓存行大小对齐 (64字节)
     single_deque_size = (single_deque_size + CACHE_LINE_SIZE - 1) & ~(CACHE_LINE_SIZE - 1); 
     global_size += single_deque_size * MAX_THREADS;
 
     // 2.2 workers 数组 (WorkerContext 结构体)
     long long worker_ctx_size = 0;
-    worker_ctx_size += sizeof(pthread_t);                               // thread
-    worker_ctx_size += sizeof(int);                                     // thread_id
-    worker_ctx_size = (worker_ctx_size + 7) & ~7;                       // 8字节对齐
+    worker_ctx_size += sizeof(pthread_t);                               // thread (通常 8 字节)
+    worker_ctx_size += sizeof(int);                                     // thread_id (4 字节)
+    worker_ctx_size = (worker_ctx_size + 7) & ~7;                       // 8字节对齐 (补齐到 16 字节)
     global_size += worker_ctx_size * MAX_THREADS;
 
     // 2.3 active_threads 全局原子变量 (alignas 64)
     global_size += CACHE_LINE_SIZE; 
+    global_size += sizeof(VIT*);                                        // 全局指针
     predicted += global_size;
 
-    // 3. 主线程栈内存：calc() 函数中的 VLA (变长数组) 开销
+    // 3. element 结构体大小预计算 (用于 Beam Search 堆)
+    // Value: double(8字节), State: int(4字节), T3_State: int(4字节)
+    long long element_size = sizeof(ElementType) + sizeof(int) + sizeof(int);
+    element_size = (element_size + 7) & ~7;                             // 刚好是 16 字节对齐
+
+    // 4. 主线程栈内存：calc() 函数中的 VLA (变长数组) 开销
     long long main_stack = 0;
     if (MAX_THREADS > 2 && obserRouteLEN >= (MAX_THREADS << 1)) {
-        main_stack += MAX_THREADS * sizeof(int);                        // midpoint[N]
-        main_stack += MAX_THREADS * sizeof(pthread_t);                  // sw_threads[N]
-        main_stack += MAX_THREADS * sizeof(int);                    // sw_tasks[N]
+        main_stack += (MAX_THREADS - 1) * sizeof(int);                  // midpoint 数组
+        
+        // nvviterNdivide 函数中的波束搜索堆：element H[2][N-1][BeamSearchWidth+1]
+        long long h_array_size = 2 * (MAX_THREADS - 1) * (BeamSearchWidth + 1) * element_size;
+        main_stack += h_array_size;
     }
     predicted += main_stack;
 
-    // 4. 子线程栈内存：worker 与 sw_worker 线程的局部核心变量
-    // 当前代码使用的是带有 BeamSearch 剪枝的最小堆，核心结构是 element H[2][BeamSearchWidth+1]
-    // 结构体 element 包含一个 ElementType (8字节) 和两个 int (4字节 + 4字节) -> 总计 16字节
-    long long single_thread_arrays = 2 * (BeamSearchWidth + 1) * sizeof(element);
-    
-    // 考虑到 sw_worker (滑动窗口) 和 worker (窃取引擎) 先后创建
-    // 尽管时间上错开，但物理内存(RSS)由于缺页中断被分配后，通常不会立刻归还操作系统。
-    // 因此这里计算 MAX_THREADS * 2 的量来估算实际 RSS 的峰值水位线。
-    long long thread_stacks = (MAX_THREADS * 2) * single_thread_arrays;
-    predicted += thread_stacks;
+    // 5. 子线程栈内存：各个 worker 线程中的局部数组开销
+    // 每个线程都在 worker() 中开辟了 element H[2][BeamSearchWidth+1]
+    long long single_worker_stack = 2 * (BeamSearchWidth + 1) * element_size;
+    long long total_worker_stacks = MAX_THREADS * single_worker_stack;
+    predicted += total_worker_stacks;
 
-    // 5. OS 及库函数基础环境开销估算 (libc, libpthread 等)
-    // pthread 即使不完全提交默认栈(通常 8MB)，在缺页中断发生时也会占用若干页表的物理内存
-    long long os_overhead = 2500 * 1024; // 约 2.5 MB (经验固定值)
+    // 6. OS 及 C 运行时库 (libc, libpthread) 基础上下文开销估算
+    long long os_overhead = 2500 * 1024; // 约 2.5 MB (涵盖 pthreads 内部结构、标准输入输出缓冲等)
     predicted += os_overhead;
 
     return predicted;
 }
 
-int main() {
-    vit = create_vit();
+int main(int argc, char *argv[]) {
+    const char *target_file = (argc > 1) ? argv[1] : NULL;
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+    if (target_file == NULL) target_file = "DR1_MJSW0_SA1_B.txt";
+#endif
+    vit = create_vit(target_file);
     struct timespec time1 = {0, 0}, time2 = {0, 0};
     
     clock_gettime(CLOCK_REALTIME, &time1);

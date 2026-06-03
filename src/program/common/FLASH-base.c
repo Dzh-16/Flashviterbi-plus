@@ -8,12 +8,48 @@
 #include<pthread.h>
 #include<sys/resource.h>
 
-//parameter set 
-#define K_STATE 2048
-#define T_STATE 50
+// Parameter set
+#define FLASH_DATA_MODE_SIMU 0
+#define FLASH_DATA_MODE_REAL 1
+
+#ifndef FLASH_DATA_MODE
+#define FLASH_DATA_MODE FLASH_DATA_MODE_SIMU
+#endif
+
+#ifndef K_STATE
+#define K_STATE 64
+#endif
+
+#ifndef obserRouteLEN
 #define obserRouteLEN 512
-#define MAX_THREADS 30
-const char data_path[] = "../../input/simu/";
+#endif
+
+#ifndef T_STATE
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+#define T_STATE obserRouteLEN
+#else
+#define T_STATE 50
+#endif
+#endif
+
+#ifndef MAX_THREADS
+#define MAX_THREADS 10
+#endif
+
+#ifndef DATA_PATH_LITERAL
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+#define DATA_PATH_LITERAL "../../input/real/"
+#else
+#define DATA_PATH_LITERAL "../../input/simu/"
+#endif
+#endif
+
+#ifndef DATA_SUFFIX_LITERAL
+#define DATA_SUFFIX_LITERAL "K64_T512_pA0.253_pB1.000_s26_rand"
+#endif
+
+const char data_path[] = DATA_PATH_LITERAL;
+const char data_suffix[] = DATA_SUFFIX_LITERAL;
 
 typedef double ElementType;
 const ElementType ElementTypeNegMin = -DBL_MAX;
@@ -45,64 +81,74 @@ typedef struct
 VIT *vit;
 ThreadPool pool;
 
-char* getAddress(char *stype)
-{
-    static char path[200];
-    snprintf(path, sizeof(path), "%s%s_K2048_T512_pA1.000_pB1.000_s32_rand.txt", 
-             data_path ,stype);
-    return path;
+static void build_path(char *buffer, size_t size, const char *stype, const char *specific_file) {
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+    if (specific_file != NULL) {
+        snprintf(buffer, size, "%s%s", data_path, specific_file);
+    } else {
+        snprintf(buffer, size, "%s%s.txt", data_path, stype);
+    }
+#else
+    (void)specific_file;
+    snprintf(buffer, size, "%s%s_%s.txt", data_path, stype, data_suffix);
+#endif
 }
 
-void InitElement(VIT *vit,char *stype)
-{
-    int iLen, jLen;
-    if(strcmp(stype,"A") == 0)
-        iLen = K_STATE, jLen = K_STATE;
-    else if(strcmp(stype,"B") == 0)
-        iLen = K_STATE, jLen = T_STATE;
-    else if(strcmp(stype,"Pi") == 0)
-        iLen = K_STATE, jLen = -1;
-    else if(strcmp(stype,"ob") == 0)
-        iLen = obserRouteLEN, jLen = -1;
-    else perror("type error in void InitElement()");
-
-    char *path = getAddress(stype);
-
-    FILE *fpRead = fopen(path,"rb+");
-    if(fpRead == NULL) perror("Error opening file in void InitElement()");
-    
-    if(strcmp(stype,"ob") == 0)
-    {
-        for(int i = 0; i < iLen; ++i)
-            fscanf(fpRead, "%d", &(vit->Obroute[i]));
-        fclose(fpRead);
-        return;
+void InitElement(VIT *vit, const char *stype, const char *specific_file) {
+    char path[512];
+    build_path(path, sizeof(path), stype, specific_file);
+    FILE *fpRead = fopen(path, "r");
+    if (fpRead == NULL) {
+        fprintf(stderr, "[Error] Cannot open file: %s\n", path);
+        exit(1);
     }
 
-    for(int i = 0; i < iLen; ++i)
-    {
-        if(strcmp(stype,"Pi") == 0)
-            fscanf(fpRead, "%lf", &(vit->Pi[i]));
-        else for(int j = 0; j < jLen; ++j)
-        {
-            if(strcmp(stype,"A") == 0)
-                fscanf(fpRead, "%lf", &(vit->A[i][j])); 
-            else
-                fscanf(fpRead, "%lf", &(vit->B[i][j]));
-        }
+    if (strcmp(stype, "Pi") == 0) {
+        for (int i = 0; i < K_STATE; ++i) fscanf(fpRead, "%lf", &(vit->Pi[i]));
+    } else if (strcmp(stype, "A") == 0) {
+        for (int i = 0; i < K_STATE; ++i)
+            for (int j = 0; j < K_STATE; ++j) {
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+                fscanf(fpRead, "%lf", &(vit->A[i][j]));
+#else
+                fscanf(fpRead, "%lf", &(vit->A[i][j]));
+#endif
+            }
+    } else if (strcmp(stype, "B") == 0) {
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+        for (int t = 0; t < T_STATE; ++t)
+            for (int s = 0; s < K_STATE; ++s) fscanf(fpRead, "%lf", &(vit->B[s][t]));
+#else
+        for (int s = 0; s < K_STATE; ++s)
+            for (int t = 0; t < T_STATE; ++t) fscanf(fpRead, "%lf", &(vit->B[s][t]));
+#endif
+    } else if (strcmp(stype, "ob") == 0) {
+        for (int i = 0; i < obserRouteLEN; ++i) fscanf(fpRead, "%d", &(vit->Obroute[i]));
+    } else {
+        fprintf(stderr, "[Error] Unknown matrix type: %s\n", stype);
+        fclose(fpRead);
+        exit(1);
     }
     fclose(fpRead);
 }
 
-VIT* create_vit() {
+VIT* create_vit(const char *b_file) {
     VIT* vit = (VIT*)malloc(sizeof(VIT));
-    if(vit == NULL) perror("malloc failed in VIT* create_vit()");
+    if (vit == NULL) { perror("malloc failed"); exit(1); }
 
-    InitElement(vit,"A");
-    InitElement(vit,"B");
-    InitElement(vit,"Pi");
-    InitElement(vit,"ob");
-    
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+    InitElement(vit, "Pi", "Pi.txt");
+    InitElement(vit, "A", "A.txt");
+    InitElement(vit, "B", b_file);
+    for (int i = 0; i < obserRouteLEN; ++i) vit->Obroute[i] = i;
+#else
+    (void)b_file;
+    InitElement(vit, "A", NULL);
+    InitElement(vit, "B", NULL);
+    InitElement(vit, "Pi", NULL);
+    InitElement(vit, "ob", NULL);
+#endif
+
     return vit;
 }
 
@@ -435,9 +481,12 @@ long long predict_memory() {
     return predicted;
 }
 
-int main()
-{
-    vit = create_vit();
+int main(int argc, char *argv[]) {
+    const char *target_file = (argc > 1) ? argv[1] : NULL;
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+    if (target_file == NULL) target_file = "DR1_MJSW0_SA1_B.txt";
+#endif
+    vit = create_vit(target_file);
     struct timespec time1 = {0, 0};
     struct timespec time2 = {0, 0};
     clock_gettime(CLOCK_REALTIME, &time1);

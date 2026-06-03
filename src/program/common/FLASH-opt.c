@@ -6,15 +6,50 @@
 #include<float.h>
 #include<time.h>
 #include<pthread.h>
+#include<sys/resource.h>
 
-//parameter set 
-#define K_STATE 1024
-#define T_FRAME 308
-#define LABEL_LEN 16
-#define MAX_THREADS 5
-const int obserRouteLEN = T_FRAME;
+// Parameter set
+#define FLASH_DATA_MODE_SIMU 0
+#define FLASH_DATA_MODE_REAL 1
 
-const char data_path[] = "../../input/real/";
+#ifndef FLASH_DATA_MODE
+#define FLASH_DATA_MODE FLASH_DATA_MODE_SIMU
+#endif
+
+#ifndef K_STATE
+#define K_STATE 64
+#endif
+
+#ifndef obserRouteLEN
+#define obserRouteLEN 512
+#endif
+
+#ifndef T_STATE
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+#define T_STATE obserRouteLEN
+#else
+#define T_STATE 50
+#endif
+#endif
+
+#ifndef MAX_THREADS
+#define MAX_THREADS 10
+#endif
+
+#ifndef DATA_PATH_LITERAL
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+#define DATA_PATH_LITERAL "../../input/real/"
+#else
+#define DATA_PATH_LITERAL "../../input/simu/"
+#endif
+#endif
+
+#ifndef DATA_SUFFIX_LITERAL
+#define DATA_SUFFIX_LITERAL "K64_T512_pA0.253_pB1.000_s26_rand"
+#endif
+
+const char data_path[] = DATA_PATH_LITERAL;
+const char data_suffix[] = DATA_SUFFIX_LITERAL;
 
 typedef double ElementType;
 const ElementType ElementTypeNegMin = -DBL_MAX;
@@ -26,12 +61,12 @@ typedef struct {
 typedef struct {
     ElementType Pi[K_STATE];
     ElementType A[K_STATE][K_STATE];
-    ElementType B[K_STATE][T_FRAME];
-    int Obroute[T_FRAME];
+    ElementType B[T_STATE][K_STATE];
+    int Obroute[obserRouteLEN];
 
-    int Ans[T_FRAME];
+    int Ans[obserRouteLEN];
     int memory_bytes;
-    INTERVAL Q[T_FRAME];
+    INTERVAL Q[obserRouteLEN];
 } VIT;
 
 typedef struct
@@ -46,18 +81,22 @@ typedef struct
 VIT *vit;
 ThreadPool pool;
 
-void getAddress(char *buffer, size_t size, const char *stype, const char* fileName) {
-    if (fileName) {
-        snprintf(buffer, size, "%s%s", data_path, fileName);
+static void build_path(char *buffer, size_t size, const char *stype, const char *specific_file) {
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+    if (specific_file != NULL) {
+        snprintf(buffer, size, "%s%s", data_path, specific_file);
     } else {
         snprintf(buffer, size, "%s%s.txt", data_path, stype);
     }
+#else
+    (void)specific_file;
+    snprintf(buffer, size, "%s%s_%s.txt", data_path, stype, data_suffix);
+#endif
 }
 
-void InitElement(VIT *vit, char *stype, const char* specificFile) {
-    char path[256];
-    getAddress(path, sizeof(path), stype, specificFile);
-    
+void InitElement(VIT *vit, const char *stype, const char *specific_file) {
+    char path[512];
+    build_path(path, sizeof(path), stype, specific_file);
     FILE *fpRead = fopen(path, "r");
     if (fpRead == NULL) {
         fprintf(stderr, "[Error] Cannot open file: %s\n", path);
@@ -66,30 +105,56 @@ void InitElement(VIT *vit, char *stype, const char* specificFile) {
 
     if (strcmp(stype, "Pi") == 0) {
         for (int i = 0; i < K_STATE; ++i) fscanf(fpRead, "%lf", &(vit->Pi[i]));
-    } 
-    else if (strcmp(stype, "A") == 0) {
+    } else if (strcmp(stype, "A") == 0) {
         for (int i = 0; i < K_STATE; ++i)
-            for (int j = 0; j < K_STATE; ++j) fscanf(fpRead, "%lf", &(vit->A[i][j]));
-    } 
-    else if (strcmp(stype, "B") == 0) {
-        for (int i = 0; i < T_FRAME; ++i)
-            for (int j = 0; j < K_STATE; ++j) fscanf(fpRead, "%lf", &(vit->B[j][i]));
+            for (int j = 0; j < K_STATE; ++j) {
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+                fscanf(fpRead, "%lf", &(vit->A[j][i]));
+#else
+                fscanf(fpRead, "%lf", &(vit->A[j][i]));
+#endif
+            }
+    } else if (strcmp(stype, "B") == 0) {
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+        for (int t = 0; t < T_STATE; ++t)
+            for (int s = 0; s < K_STATE; ++s) fscanf(fpRead, "%lf", &(vit->B[t][s]));
+#else
+        for (int s = 0; s < K_STATE; ++s)
+            for (int t = 0; t < T_STATE; ++t) fscanf(fpRead, "%lf", &(vit->B[t][s]));
+#endif
+    } else if (strcmp(stype, "ob") == 0) {
+        for (int i = 0; i < obserRouteLEN; ++i) fscanf(fpRead, "%d", &(vit->Obroute[i]));
+    } else {
+        fprintf(stderr, "[Error] Unknown matrix type: %s\n", stype);
+        fclose(fpRead);
+        exit(1);
     }
     fclose(fpRead);
 }
 
-VIT* create_vit(const char* b_file) {
+VIT* create_vit(const char *b_file) {
     VIT* vit = (VIT*)malloc(sizeof(VIT));
     if (vit == NULL) { perror("malloc failed"); exit(1); }
 
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
     InitElement(vit, "Pi", "Pi.txt");
     InitElement(vit, "A", "A.txt");
     InitElement(vit, "B", b_file);
-    for(int i = 0; i < T_FRAME; ++i)
-        vit->Obroute[i] = i;
-    
-    memset(vit->Ans, 0, sizeof(vit->Ans));
-    vit->memory_bytes = 0;
+    for (int i = 0; i < obserRouteLEN; ++i) vit->Obroute[i] = i;
+#else
+    (void)b_file;
+    InitElement(vit, "A", NULL);
+    InitElement(vit, "B", NULL);
+    InitElement(vit, "Pi", NULL);
+    InitElement(vit, "ob", NULL);
+#endif
+
+    for (register int i = 0; i < K_STATE; ++i) vit->Pi[i] = log(vit->Pi[i]);
+    for (register int i = 0; i < K_STATE; ++i)
+        for (register int j = 0; j < K_STATE; ++j) vit->A[i][j] = log(vit->A[i][j]);
+    for (register int i = 0; i < T_STATE; ++i)
+        for (register int j = 0; j < K_STATE; ++j) vit->B[i][j] = log(vit->B[i][j]);
+
     return vit;
 }
 
@@ -126,7 +191,7 @@ void nvviterNdivide(int L, int R, int *N, int *midpoint, ElementType T1[2][K_STA
     {
         for(register int i = 0; i < K_STATE; ++i)
         {
-            T1[0][i] = log(vit->Pi[i]) + log(vit->B[i][T]);
+            T1[0][i] = (vit->Pi[i]) + (vit->B[T][i]);
         }
     }
     else
@@ -134,7 +199,7 @@ void nvviterNdivide(int L, int R, int *N, int *midpoint, ElementType T1[2][K_STA
         register int state = vit->Ans[L-1];
         for(register int i = 0; i < K_STATE; ++i)
         {
-            T1[0][i] = log(vit->A[state][i]) + log(vit->B[i][T]);
+            T1[0][i] = (vit->A[i][state]) + (vit->B[T][i]);
         }
         for(register int j = 0; j+1 < (*N); ++j)
             for(register int i = 0; i < K_STATE; ++i)
@@ -151,10 +216,10 @@ void nvviterNdivide(int L, int R, int *N, int *midpoint, ElementType T1[2][K_STA
 
         for(register int i = 0; i < K_STATE; ++i)
         {
-            score = ElementTypeNegMin; arg = -1; tmp = log(vit->B[i][T]);
+            score = ElementTypeNegMin; arg = -1; tmp = (vit->B[T][i]);
             for(register int k = 0; k < K_STATE; ++k)
             {
-                ktmp = tmp + T1[cur][k] + log(vit->A[k][i]);
+                ktmp = tmp + T1[cur][k] + (vit->A[i][k]);
                 if(ktmp > score)
                     arg = k, score = ktmp;
             }
@@ -196,7 +261,7 @@ void nvviter(int L, int R, int midpoint, ElementType T1[2][K_STATE], int T2[2][K
     {
         for(register int i = 0; i < K_STATE; ++i)
         {
-            T1[0][i] = log(vit->Pi[i]) + log(vit->B[i][T]);
+            T1[0][i] = (vit->Pi[i]) + (vit->B[T][i]);
         }
     }
     else
@@ -204,7 +269,7 @@ void nvviter(int L, int R, int midpoint, ElementType T1[2][K_STATE], int T2[2][K
         register int state = vit->Ans[L-1];
         for(register int i = 0; i < K_STATE; ++i)
         {
-            T1[0][i] = log(vit->A[state][i]) + log(vit->B[i][T]);
+            T1[0][i] = (vit->A[i][state]) + (vit->B[T][i]);
             T2[0][i] = state;
         }
     }
@@ -217,10 +282,10 @@ void nvviter(int L, int R, int midpoint, ElementType T1[2][K_STATE], int T2[2][K
 
         for(register int i = 0; i < K_STATE; ++i)
         {
-            score = ElementTypeNegMin; arg = -1; tmp = log(vit->B[i][T]);
+            score = ElementTypeNegMin; arg = -1; tmp = (vit->B[T][i]);
             for(register int k = 0; k < K_STATE; ++k)
             {
-                ktmp = tmp + T1[cur][k] + log(vit->A[k][i]);
+                ktmp = tmp + T1[cur][k] + (vit->A[i][k]);
                 if(ktmp > score)
                     arg = k, score = ktmp;
             }
@@ -325,13 +390,18 @@ static inline void ThreadPoolDestory()
 void calc()
 {
     int N = MAX_THREADS;
-    vit->memory_bytes = 0;
     if (N > 2 && obserRouteLEN >= N << 1)
     {
         int midpoint[N-1];
         ElementType T1[2][K_STATE];
         int T2[2][N - 1][K_STATE];
+
+        struct timespec time3 = {0, 0};
+        struct timespec time4 = {0, 0};
+        clock_gettime(CLOCK_REALTIME, &time3);
         nvviterNdivide(0, obserRouteLEN-1, &N, midpoint, T1, T2);
+        clock_gettime(CLOCK_REALTIME, &time4);
+        printf("Fime: %lf \n", (time4.tv_sec - time3.tv_sec) + (time4.tv_nsec - time3.tv_nsec)*1e-9);
 
         pool.qH = pool.qT = N-2;
         addQ(&(pool.qH), 0, midpoint[0]);
@@ -339,7 +409,6 @@ void calc()
             addQ(&(pool.qH), midpoint[i]+1, midpoint[i+1]);
         addQ(&(pool.qH), midpoint[N-2]+1, obserRouteLEN-1);
 
-        vit->memory_bytes = sizeof(midpoint) + sizeof(T1) + sizeof(T2);
     }
     else
         pool.qH = pool.qT = -1,
@@ -347,16 +416,56 @@ void calc()
     
     ThreadPoolInit();
     ThreadPoolDestory();
-
-    int tmp = MAX_THREADS*(2*K_STATE*sizeof(ElementType)+2*K_STATE*sizeof(int));
-    if(tmp > vit->memory_bytes)
-        vit->memory_bytes = tmp;
-    vit->memory_bytes += sizeof(ThreadPool)+sizeof(obserRouteLEN*sizeof(INTERVAL));
 }
 
-int main(int argc, char *argv[])
-{
-    const char *target_file = (argc > 1) ? argv[1] : "DR1_MJSW0_SA1_B.txt";
+long long predict_memory() {
+    long long predicted = 0;
+
+    // 1. 堆内存：VIT 结构体
+    long long vit_size = 0;
+    vit_size += (long long)K_STATE * sizeof(ElementType);               // Pi 数组
+    vit_size += (long long)K_STATE * K_STATE * sizeof(ElementType);     // A 二维数组
+    vit_size += (long long)T_STATE * K_STATE * sizeof(ElementType);     // B 二维数组
+    vit_size += (long long)obserRouteLEN * sizeof(int);                 // Obroute 数组
+    vit_size += (long long)obserRouteLEN * sizeof(int);                 // Ans 数组
+    vit_size += (long long)obserRouteLEN * sizeof(INTERVAL);            // Q 数组
+    vit_size = (vit_size + 7) & ~7; // 8字节对齐
+    predicted += vit_size;
+
+    // 2. 全局/BSS段：ThreadPool 结构体大小
+    long long pool_size = 0;
+    pool_size += sizeof(pthread_mutex_t);                               // lock
+    pool_size += sizeof(pthread_cond_t);                                // cond
+    pool_size += (long long)MAX_THREADS * sizeof(pthread_t);            // threads 数组
+    pool_size += 3 * sizeof(int);                                       // qH, qT, shutdown
+    pool_size = (pool_size + 7) & ~7; // 8字节对齐
+    predicted += pool_size;
+
+    // 3. 主线程栈内存：calc() 函数中的 VLA (变长数组) 开销
+    long long main_stack = 0;
+    if (MAX_THREADS > 2 && obserRouteLEN >= (MAX_THREADS << 1)) {
+        main_stack += (MAX_THREADS - 1) * sizeof(int);                  // midpoint 数组
+        main_stack += 2 * K_STATE * sizeof(ElementType);                // T1 数组
+        main_stack += 2 * (MAX_THREADS - 1) * K_STATE * sizeof(int);    // T2 数组
+    }
+    predicted += main_stack;
+
+    // 4. 子线程栈内存：worker 线程的局部变量 T1 和 T2 总和
+    long long worker_stacks = MAX_THREADS * (2 * K_STATE * sizeof(ElementType) + 2 * K_STATE * sizeof(int));
+    predicted += worker_stacks;
+
+    // 5. OS 及库函数基础环境开销估算 (libc, libpthread 等)
+    long long os_overhead = 2500 * 1024; // 约 2.5 MB
+    predicted += os_overhead;
+
+    return predicted;
+}
+
+int main(int argc, char *argv[]) {
+    const char *target_file = (argc > 1) ? argv[1] : NULL;
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+    if (target_file == NULL) target_file = "DR1_MJSW0_SA1_B.txt";
+#endif
     vit = create_vit(target_file);
     struct timespec time1 = {0, 0};
     struct timespec time2 = {0, 0};
@@ -364,7 +473,27 @@ int main(int argc, char *argv[])
     calc();
     clock_gettime(CLOCK_REALTIME, &time2); 
     printf("time: %lf \n", (time2.tv_sec - time1.tv_sec) + (time2.tv_nsec - time1.tv_nsec)*1e-9);
+    vit->memory_bytes = predict_memory();
     printAns(vit);
+
+    struct rusage usage;
+
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+        // 用户态 CPU 时间
+        printf("User CPU time: %ld.%06ld seconds\n", 
+               usage.ru_utime.tv_sec, usage.ru_utime.tv_usec);
+        
+        // 内核态 CPU 时间
+        printf("System CPU time: %ld.%06ld seconds\n", 
+               usage.ru_stime.tv_sec, usage.ru_stime.tv_usec);
+        
+        // 最大常驻内存集大小 (Max Resident Set Size)
+        printf("Max RSS memory: %ld KB\n", usage.ru_maxrss);
+        
+        // 缺页中断次数
+        printf("Page faults (hard): %ld\n", usage.ru_majflt);
+    }
+    
     delete_vit(vit);
     return 0;
 }

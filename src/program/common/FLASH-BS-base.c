@@ -6,17 +6,55 @@
 #include<float.h>
 #include<time.h>
 #include<pthread.h>
+#include<sys/resource.h>
 
-//parameter set 
-#define K_STATE 1024
-#define T_FRAME 308
-#define LABEL_LEN 16
-#define MAX_THREADS 5
-const int obserRouteLEN = T_FRAME;
-const int BeamSearchWidth = 1024;
+// Parameter set
+#define FLASH_DATA_MODE_SIMU 0
+#define FLASH_DATA_MODE_REAL 1
 
-const char data_path[] = "../../input/real/";
+#ifndef FLASH_DATA_MODE
+#define FLASH_DATA_MODE FLASH_DATA_MODE_SIMU
+#endif
 
+#ifndef K_STATE
+#define K_STATE 64
+#endif
+
+#ifndef obserRouteLEN
+#define obserRouteLEN 512
+#endif
+
+#ifndef T_STATE
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+#define T_STATE obserRouteLEN
+#else
+#define T_STATE 50
+#endif
+#endif
+
+#ifndef MAX_THREADS
+#define MAX_THREADS 10
+#endif
+
+#ifndef DATA_PATH_LITERAL
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+#define DATA_PATH_LITERAL "../../input/real/"
+#else
+#define DATA_PATH_LITERAL "../../input/simu/"
+#endif
+#endif
+
+#ifndef DATA_SUFFIX_LITERAL
+#define DATA_SUFFIX_LITERAL "K64_T512_pA0.253_pB1.000_s26_rand"
+#endif
+
+#ifndef BEAM_SEARCH_WIDTH
+#define BEAM_SEARCH_WIDTH K_STATE
+#endif
+
+const int BeamSearchWidth = BEAM_SEARCH_WIDTH;
+const char data_path[] = DATA_PATH_LITERAL;
+const char data_suffix[] = DATA_SUFFIX_LITERAL;
 typedef double ElementType;
 typedef int Status;
 const ElementType ElementTypeNegMin = -DBL_MAX;
@@ -28,12 +66,12 @@ typedef struct {
 typedef struct {
     ElementType Pi[K_STATE];
     ElementType A[K_STATE][K_STATE];
-    ElementType B[K_STATE][T_FRAME];
-    int Obroute[T_FRAME];
+    ElementType B[K_STATE][T_STATE];
+    int Obroute[obserRouteLEN];
 
-    int Ans[T_FRAME];
+    int Ans[obserRouteLEN];
     int memory_bytes;
-    INTERVAL Q[T_FRAME];
+    INTERVAL Q[obserRouteLEN];
 } VIT;
 
 typedef struct
@@ -103,32 +141,24 @@ void create_min_heap(element **heap)
     {
         parent = node;
         child = 2 * node;
-        // int max_node = 2 * node + 1;
-        element temp = *((*heap) + parent);     // Save current parent node
-        // for (; child <= total; child *= 2, max_node = 2 * parent + 1)
+        element temp = *((*heap) + parent);     
         for (; child <= total; child *= 2)
         {
-            if (child + 1 <= total && (*((*heap) + child)).Value > (*((*heap) + child + 1)).Value)       //Find smaller child node
+            if (child + 1 <= total && (*((*heap) + child)).Value > (*((*heap) + child + 1)).Value)       
             {
                 child++;
             }
-            if (temp.Value <= (*((*heap) + child)).Value)       //If parent node <= smallest child node, heap property satisfied, break loop
-            { // Changed from < to <=, no swap for child nodes equal to parent
+            if (temp.Value <= (*((*heap) + child)).Value)       
+            { 
                 break;
             }
             *((*heap) + parent) = *((*heap) + child);
             parent = child;
         }
-        *((*heap) + parent) = temp;     //Assign value to parent node position, *heap is heap head address, plus parent position is parent address, then * gets value
+        *((*heap) + parent) = temp;     
     }
 }
 
-// **
-//  * Replace smallest element in heap and maintain min heap property
-//  * @param heap Min heap
-//  * @param newValue New replacement value
-//  * @param newState New state
-//  */
 void replace_min_heap_element(element **heap, ElementType newValue, int newState, int newT3_State)
 {
     // Replace heap top element with new value
@@ -143,19 +173,14 @@ void replace_min_heap_element(element **heap, ElementType newValue, int newState
     // Top-down heap adjustment
     while (child <= total)
     {
-        // Find smaller of left/right child nodes
         if (child + 1 <= total && (*heap)[child].Value > (*heap)[child + 1].Value)
         {
             child++;
         }
-
-        // If parent <= smallest child, heap property satisfied
         if ((*heap)[parent].Value <= (*heap)[child].Value)
         {
             break;
         }
-
-        // Swap parent and child
         element temp = (*heap)[parent];
         (*heap)[parent] = (*heap)[child];
         (*heap)[child] = temp;
@@ -167,98 +192,98 @@ void replace_min_heap_element(element **heap, ElementType newValue, int newState
 
 Status generate_state_heap(ElementType probability_i, int i, element **heap_total, int T3_State)
 {
-    element *num = *heap_total;      // Position storing tree count
-    element *position = *heap_total; // Current node position in tree
-    position = position + i + 1;     // positi moves back i+1 positions each time, already calculated i points
+    element *num = *heap_total;      
+    element *position = *heap_total; 
+    position = position + i + 1;     
     if (i < BeamSearchWidth - 1)
-    { // When tree not full
+    { 
         insert_binary_tree(position, probability_i, i, T3_State);
         (*num).Value++;
-        // Output result after insertion, for testing
-        //  printf("total number is %d ,new element is %lf  ,state is %d  ,T3 State is%d\n",(int)((*num).Value),(*position).Value,(*position).State,(*position).T3_State);
         return 0;
     }
     else if (i == BeamSearchWidth - 1)
-    { // Tree just filled
+    { 
         insert_binary_tree(position, probability_i, i, T3_State);
         (*num).Value++;
-        // Output result after insertion, for testing
-        //  printf("\ntotal number is %d  ,new element is %lf  ,state is %d  \n",(int)((*num).Value),(*position).Value,(*position).State);
         create_min_heap(heap_total);
-        // Output sorted result, for testing
-        //  print_heap_element(heap_total);
         return 0;
     }
     else
-    { // Tree full, and next element > min value, replace and output 1
+    { 
         if (probability_i > (*heap_total)[1].Value)
         {
-            // printf("\nChange:new element value is %lf state is %d T3 State is%d,Total min element is %lf  state is %d T3 State is%d \n",probability_i,i,T3_State,(*heap_total)[1].Value,(*heap_total)[1].State,(*heap_total)[1].T3_State);
-            // (*heap_total)[1].Value=probability_i;
-            // (*heap_total)[1].State=i;
-            // create_max_heap(heap_total);
             replace_min_heap_element(heap_total, probability_i, i, T3_State);
-            // Output sorted result, for testing
-            //  print_heap_element(heap_total);
             return 1;
         }
-        // Tree full, and next element <= min value, no replace, output 2
         else
         {
-            // printf("Keep:new element value is %lf  state is %d  ,Total min element is %lf  state is %d  \n",probability_i,i,(*heap_total)[1].Value,(*heap_total)[1].State);
             return 2;
         }
     }
 }
 
-
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 
-void getAddress(char *buffer, size_t size, const char *stype, const char* fileName) {
-    if (fileName) {
-        snprintf(buffer, size, "%s%s", data_path, fileName);
+static void build_path(char *buffer, size_t size, const char *stype, const char *specific_file) {
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+    if (specific_file != NULL) {
+        snprintf(buffer, size, "%s%s", data_path, specific_file);
     } else {
         snprintf(buffer, size, "%s%s.txt", data_path, stype);
     }
+#else
+    (void)specific_file;
+    snprintf(buffer, size, "%s%s_%s.txt", data_path, stype, data_suffix);
+#endif
 }
 
-void InitElement(VIT *vit, char *stype, const char* specificFile) {
-    char path[256];
-    getAddress(path, sizeof(path), stype, specificFile);
-    
+void InitElement(VIT *vit, const char *stype, const char *specific_file) {
+    char path[512];
+    build_path(path, sizeof(path), stype, specific_file);
     FILE *fpRead = fopen(path, "r");
-    if (fpRead == NULL) {
-        fprintf(stderr, "[Error] Cannot open file: %s\n", path);
-        exit(1);
-    }
-
+    if (fpRead == NULL) { fprintf(stderr, "[Error] Cannot open file: %s\n", path); exit(1); }
     if (strcmp(stype, "Pi") == 0) {
         for (int i = 0; i < K_STATE; ++i) fscanf(fpRead, "%lf", &(vit->Pi[i]));
-    } 
-    else if (strcmp(stype, "A") == 0) {
+    } else if (strcmp(stype, "A") == 0) {
         for (int i = 0; i < K_STATE; ++i)
             for (int j = 0; j < K_STATE; ++j) fscanf(fpRead, "%lf", &(vit->A[i][j]));
-    } 
-    else if (strcmp(stype, "B") == 0) {
-        for (int i = 0; i < T_FRAME; ++i)
-            for (int j = 0; j < K_STATE; ++j) fscanf(fpRead, "%lf", &(vit->B[j][i]));
+    } else if (strcmp(stype, "B") == 0) {
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+        for (int t = 0; t < T_STATE; ++t)
+            for (int s = 0; s < K_STATE; ++s) fscanf(fpRead, "%lf", &(vit->B[s][t]));
+#else
+        for (int s = 0; s < K_STATE; ++s)
+            for (int t = 0; t < T_STATE; ++t) fscanf(fpRead, "%lf", &(vit->B[s][t]));
+#endif
+    } else if (strcmp(stype, "ob") == 0) {
+        for (int i = 0; i < obserRouteLEN; ++i) fscanf(fpRead, "%d", &(vit->Obroute[i]));
+    } else {
+        fprintf(stderr, "[Error] Unknown matrix type: %s\n", stype); fclose(fpRead); exit(1);
     }
     fclose(fpRead);
 }
 
-VIT* create_vit(const char* b_file) {
+VIT* create_vit(const char *b_file) {
     VIT* vit = (VIT*)malloc(sizeof(VIT));
     if (vit == NULL) { perror("malloc failed"); exit(1); }
-
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
     InitElement(vit, "Pi", "Pi.txt");
     InitElement(vit, "A", "A.txt");
     InitElement(vit, "B", b_file);
-    for(int i = 0; i < T_FRAME; ++i)
-        vit->Obroute[i] = i;
-    
-    memset(vit->Ans, 0, sizeof(vit->Ans));
-    vit->memory_bytes = 0;
+    for (int i = 0; i < obserRouteLEN; ++i) vit->Obroute[i] = i;
+#else
+    (void)b_file;
+    InitElement(vit, "A", NULL);
+    InitElement(vit, "B", NULL);
+    InitElement(vit, "Pi", NULL);
+    InitElement(vit, "ob", NULL);
+#endif
+
+#ifdef FLASH_HAS_ATOMIC_Q
+    for (int i = 0; i < obserRouteLEN; ++i) atomic_init(&vit->Q[i], 0);
+#endif
+
     return vit;
 }
 
@@ -333,7 +358,8 @@ void nvviterNdivide(int L, int R, int *N, int *midpoint, element H[2][(*N)-1][Be
 
         for(register int i = 0; i < K_STATE; ++i)
         {
-            score = ElementTypeNegMin; arg = -1; tmp = log(vit->B[i][T]);
+            score = ElementTypeNegMin; arg = -1; 
+            tmp = log(vit->B[i][T]);
             for(register int k = 0; k < BeamSearchWidth; ++k)
             {
                 int preState = H[cur][1][k+1].State;
@@ -423,7 +449,8 @@ void nvviter(int L, int R, int midpoint, element H[2][BeamSearchWidth+1])
 
         for(register int i = 0; i < K_STATE; ++i)
         {
-            score = ElementTypeNegMin; arg = -1; tmp = log(vit->B[i][T]);
+            score = ElementTypeNegMin; arg = -1; 
+            tmp = log(vit->B[i][T]);
             for(register int k = 0; k < BeamSearchWidth; ++k)
             {
                 int preState = H[cur][k+1].State;
@@ -535,20 +562,23 @@ static inline void ThreadPoolDestory()
 void calc()
 {
     int N = MAX_THREADS;
-    vit->memory_bytes = 0;
     if (N > 2 && obserRouteLEN >= N << 1)
     {
         int midpoint[N-1];
         element H[2][N-1][BeamSearchWidth+1];
+
+        struct timespec time3 = {0, 0};
+        struct timespec time4 = {0, 0};
+        clock_gettime(CLOCK_REALTIME, &time3);
         nvviterNdivide(0, obserRouteLEN-1, &N, midpoint, H);
+        clock_gettime(CLOCK_REALTIME, &time4);
+        printf("Fime: %lf \n", (time4.tv_sec - time3.tv_sec) + (time4.tv_nsec - time3.tv_nsec)*1e-9);
 
         pool.qH = pool.qT = N-2;
         addQ(&(pool.qH), 0, midpoint[0]);
         for(register int i = 0; i+2 < N; ++i)
             addQ(&(pool.qH), midpoint[i]+1, midpoint[i+1]);
         addQ(&(pool.qH), midpoint[N-2]+1, obserRouteLEN-1);
-
-        vit->memory_bytes = sizeof(midpoint) + sizeof(H);
     }
     else
         pool.qH = pool.qT = -1,
@@ -556,16 +586,77 @@ void calc()
     
     ThreadPoolInit();
     ThreadPoolDestory();
-
-    int tmp = MAX_THREADS*(2*(BeamSearchWidth+1)*sizeof(element));
-    if(tmp > vit->memory_bytes)
-        vit->memory_bytes = tmp;
-    vit->memory_bytes += sizeof(ThreadPool)+sizeof(obserRouteLEN*sizeof(INTERVAL));
 }
 
-int main(int argc, char *argv[])
-{
-    const char *target_file = (argc > 1) ? argv[1] : "DR1_MJSW0_SA1_B.txt";
+long long predict_memory() {
+    int N = MAX_THREADS;
+    long long predicted = 0;
+
+    // =================================================================
+    // 1. 堆内存：拆解计算 VIT 结构体大小
+    // =================================================================
+    long long vit_size = 0;
+    vit_size += (long long)K_STATE * sizeof(ElementType);                   // Pi 数组
+    vit_size += (long long)K_STATE * K_STATE * sizeof(ElementType);         // A 二维数组 (大头: ~33.5 MB)
+    vit_size += (long long)K_STATE * T_STATE * sizeof(ElementType);         // B 二维数组
+    vit_size += (long long)obserRouteLEN * sizeof(int);                     // Obroute 数组
+    vit_size += (long long)obserRouteLEN * sizeof(int);                     // Ans 数组
+    vit_size += sizeof(int);                                                // memory_bytes 变量
+    vit_size += (long long)obserRouteLEN * 2 * sizeof(int);                 // Q 数组 (INTERVAL 含 L,R 两个 int)
+    
+    // 结构体内最大成员是 double (8字节)，按 8 字节边界进行内存对齐补齐
+    vit_size = (vit_size + 7) & ~7; 
+    predicted += vit_size;
+
+
+    // =================================================================
+    // 2. 全局/BSS段：拆解计算 ThreadPool 结构体大小
+    // =================================================================
+    long long pool_size = 0;
+    pool_size += sizeof(pthread_mutex_t);                                   // lock
+    pool_size += sizeof(pthread_cond_t);                                    // cond
+    pool_size += (long long)MAX_THREADS * sizeof(pthread_t);                // threads 数组
+    pool_size += 3 * sizeof(int);                                           // qH, qT, shutdown 三个 int
+    
+    // 同样考虑 64 位系统的 8 字节对齐补齐
+    pool_size = (pool_size + 7) & ~7;
+    predicted += pool_size;
+
+
+    // =================================================================
+    // 3. 主线程栈内存：模拟 calc() 函数中分支的 VLA (变长数组) 开销
+    // =================================================================
+    long long main_stack = 0;
+    if (N > 2 && obserRouteLEN >= (N << 1)) {
+        main_stack += (N - 1) * sizeof(int);                                // midpoint 数组
+        // calc() 中的 VLA: element H[2][N-1][BeamSearchWidth+1];
+        main_stack += 2 * (N - 1) * (BeamSearchWidth + 1) * sizeof(element); 
+    }
+    predicted += main_stack;
+
+
+    // =================================================================
+    // 4. 子线程栈内存：所有 worker 线程的局部变量 H 总和
+    // =================================================================
+    // worker() 中的局部数组: element H[2][BeamSearchWidth+1];
+    long long worker_stacks = MAX_THREADS * (2 * (BeamSearchWidth + 1) * sizeof(element));
+    predicted += worker_stacks;
+
+
+    // =================================================================
+    // 5. 基础环境开销：libc, libpthread, 以及 OS 线程页表等固定常数
+    // =================================================================
+    long long os_overhead = 2500 * 1024; // 预估约 2.5 MB 基础系统开销
+    predicted += os_overhead;
+
+    return predicted;
+}
+
+int main(int argc, char *argv[]) {
+    const char *target_file = (argc > 1) ? argv[1] : NULL;
+#if FLASH_DATA_MODE == FLASH_DATA_MODE_REAL
+    if (target_file == NULL) target_file = "DR1_MJSW0_SA1_B.txt";
+#endif
     vit = create_vit(target_file);
     struct timespec time1 = {0, 0};
     struct timespec time2 = {0, 0};
@@ -573,7 +664,23 @@ int main(int argc, char *argv[])
     calc();
     clock_gettime(CLOCK_REALTIME, &time2); 
     printf("time: %lf \n", (time2.tv_sec - time1.tv_sec) + (time2.tv_nsec - time1.tv_nsec)*1e-9);
+    vit->memory_bytes = predict_memory();
     printAns(vit);
+
+    struct rusage usage;
+
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+        printf("User CPU time: %ld.%06ld seconds\n", 
+               usage.ru_utime.tv_sec, usage.ru_utime.tv_usec);
+        
+        printf("System CPU time: %ld.%06ld seconds\n", 
+               usage.ru_stime.tv_sec, usage.ru_stime.tv_usec);
+        
+        printf("Max RSS memory: %ld KB\n", usage.ru_maxrss);
+        
+        printf("Page faults (hard): %ld\n", usage.ru_majflt);
+    }
+    
     delete_vit(vit);
     return 0;
 }

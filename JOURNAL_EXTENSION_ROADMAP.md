@@ -128,11 +128,13 @@ T1[0][i] = vit->B[T_obs][i];
 
 涉及文件：
 
-- `src/program/simu/FLASH_Viterbi_multithread_paral.c`
-- `src/program/simu/FLASH_BS_Viterbi_multithread_paral.c`
-- 后续 real 侧对应版本
+- `src/program/common/FLASH-paral.c`
+- `src/program/common/FLASH-BS-paral.c`
+- `src/flash_runner.py`
 
-需要新增统计：
+当前实现状态：已完成低开销统计版。源码中通过 `ENABLE_STATS` 控制是否输出边界统计，默认开启；设为 `0` 时可以关闭统计输出并保留原运行流程。
+
+已新增统计：
 
 | 字段 | 含义 |
 |---|---|
@@ -142,7 +144,9 @@ T1[0][i] = vit->B[T_obs][i];
 | `avg_lookahead_used` | 平均实际向后看了多少步 |
 | `max_lookahead_used` | 最大向后看了多少步 |
 | `first_stage_time` | 边界预解码阶段时间 |
-| `boundary_accuracy` | 提前边界与 vanilla 或完整 FLASH 的一致率 |
+| `boundary_accuracy` | 边界预测结果与 vanilla Viterbi 在相同 target 位置的一致率，由 runner 计算 |
+
+说明：当前实现不改变 `paral` 的窗口推进策略，仍在固定 `SW_LOOK_AHEAD` 处判断是否合流，因此统计开销较低。若后续实现 `paral_adaptive`，可以把合流检查改为逐步检查，再用同一组字段记录最早收敛位置。
 
 原因：
 
@@ -152,12 +156,15 @@ T1[0][i] = vit->B[T_obs][i];
 
 涉及文件：
 
-- `src/program/simu/FLASH_Viterbi_multithread_work.c`
-- `src/program/simu/FLASH_BS_Viterbi_multithread_work.c`
-- `src/program/simu/FLASH_Viterbi_multithread_paral.c`
-- `src/program/simu/FLASH_BS_Viterbi_multithread_paral.c`
+- `src/program/common/FLASH-ws.c`
+- `src/program/common/FLASH-BS-ws.c`
+- `src/program/common/FLASH-paral.c`
+- `src/program/common/FLASH-BS-paral.c`
+- `src/flash_runner.py`
 
-需要新增统计：
+当前实现状态：已完成。调度统计与 5.2 边界统计共用 `ENABLE_STATS` 开关，默认开启；设为 `0` 时同时关闭边界统计与调度统计输出。
+
+已新增统计：
 
 | 字段 | 含义 |
 |---|---|
@@ -167,6 +174,8 @@ T1[0][i] = vit->B[T_obs][i];
 | `idle_loops` | 空闲等待或让出 CPU 次数 |
 | `active_time_per_thread` | 每个线程实际工作时间 |
 | `task_stage_time` | work-stealing 阶段耗时 |
+
+说明：`tasks_per_thread` 与 `active_time_per_thread` 以数组形式写入 CSV；`steal_attempts`、`steal_successes`、`idle_loops` 当前写入全线程汇总值。统计点只包围任务调度和 `nvviter` 调用，不进入状态转移内层循环，因此属于低开销调度观测。
 
 原因：
 
