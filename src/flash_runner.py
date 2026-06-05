@@ -10,8 +10,8 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PARAL_PROGRAM = 'FLASH-paral'
-FORMAL_FLASH_PROGRAMS = ['FLASH-base', 'FLASH-opt', 'FLASH-nolock', 'FLASH-ws', 'FLASH-paral']
-FORMAL_BS_PROGRAMS = ['FLASH-BS-base', 'FLASH-BS-opt', 'FLASH-BS-nolock', 'FLASH-BS-ws', 'FLASH-BS-paral']
+FORMAL_FLASH_PROGRAMS = ['FLASH-base', 'FLASH-opt', 'FLASH-nolock', 'FLASH-ws', 'FLASH-paral', 'FLASH-paral-unified']
+FORMAL_BS_PROGRAMS = ['FLASH-BS-base', 'FLASH-BS-opt', 'FLASH-BS-nolock', 'FLASH-BS-ws', 'FLASH-BS-paral', 'FLASH-BS-paral-unified']
 FORMAL_ALL_PROGRAMS = FORMAL_FLASH_PROGRAMS + FORMAL_BS_PROGRAMS
 COMMON_PROGRAM_SOURCES = {
     'vanilla Viterbi': 'vanilla Viterbi.c',
@@ -20,6 +20,7 @@ COMMON_PROGRAM_SOURCES = {
     'FLASH-nolock': 'FLASH-nolock.c',
     'FLASH-ws': 'FLASH-ws.c',
     'FLASH-paral': 'FLASH-paral.c',
+    'FLASH-paral-unified': 'FLASH-paral-unified.c',
     # Legacy aliases kept for old experiment scripts.
     'FLASH_Viterbi_multithread': 'FLASH-base.c',
     'FLASH_Viterbi_multithread_orin': 'FLASH-base.c',
@@ -32,6 +33,7 @@ COMMON_PROGRAM_SOURCES = {
     'FLASH-BS-nolock': 'FLASH-BS-nolock.c',
     'FLASH-BS-ws': 'FLASH-BS-ws.c',
     'FLASH-BS-paral': 'FLASH-BS-paral.c',
+    'FLASH-BS-paral-unified': 'FLASH-BS-paral-unified.c',
     'FLASH_BS_Viterbi_multithread': 'FLASH-BS-base.c',
     'FLASH_BS_Viterbi_multithread_orin': 'FLASH-BS-base.c',
     'FLASH_BS_Viterbi_multithread_opt': 'FLASH-BS-opt.c',
@@ -47,6 +49,18 @@ def path_for(*parts):
 
 def ensure_dir(path):
     Path(path).mkdir(parents=True, exist_ok=True)
+
+
+def log(message):
+    print(message, flush=True)
+
+
+def parameter_label(p):
+    return (
+        f"K={p.get('K_STATE')} T={p.get('obserRouteLEN')} "
+        f"threads={p.get('MAX_THREADS')} type={p.get('type')} "
+        f"n={p.get('n_idx', '-') }"
+    )
 
 
 def simu_suffix(p):
@@ -80,7 +94,7 @@ def check_and_generate_simu_data(p, data_path):
     if not files_missing and not p.get('force_generate', False):
         return
 
-    print(f"[Run] Generating simu data for suffix: {suffix} ...")
+    log(f"[Run] Generating simu data for suffix: {suffix} ...")
     cmd = [
         sys.executable, str(generator_script),
         '-s', str(p['seed']),
@@ -92,7 +106,7 @@ def check_and_generate_simu_data(p, data_path):
         '--type', p['type'],
     ]
     subprocess.run(cmd, check=True)
-    print('[Run] Simu data generation complete.')
+    log('[Run] Simu data generation complete.')
 
 
 def check_and_generate_real_data(p, data_path):
@@ -110,7 +124,7 @@ def check_and_generate_real_data(p, data_path):
     if not files_missing and not p.get('force_generate', False):
         return
 
-    print(f"[Run] Generating real data: K={p['K_STATE']}, T={p['obserRouteLEN']}, N={n_total} ...")
+    log(f"[Run] Generating real data: K={p['K_STATE']}, T={p['obserRouteLEN']}, N={n_total} ...")
     cmd = [
         sys.executable, str(export_script),
         str(data_path),
@@ -123,7 +137,7 @@ def check_and_generate_real_data(p, data_path):
         '--seed', str(p.get('seed', 26)),
     ]
     subprocess.run(cmd, check=True)
-    print('[Run] Real data generation complete.')
+    log('[Run] Real data generation complete.')
 
 
 def check_and_generate_data(mode, p, data_path):
@@ -203,7 +217,7 @@ def compile_program(program_name, modified_name, modified_source, paths):
 
     compile_result = subprocess.run(compile_command, capture_output=True, text=True)
     if compile_result.returncode != 0:
-        print(f"compile ERROR: {compile_result.stderr}")
+        log(f"compile ERROR for {program_name}: {compile_result.stderr}")
         return None
     return output_path
 
@@ -235,11 +249,11 @@ def csv_list(values):
 
 
 def parse_output(output):
-    time_match = re.search(r'time: ([\d.]+)', output)
-    memory_match = re.search(r'memory: (\d+)', output)
-    path_match = re.search(r'path: \[([\-\d\s]+)\]', output)
+    time_match = re.search(r'^time:\s*([\d.]+)', output, re.MULTILINE)
+    memory_match = re.search(r'^memory:\s*(\d+)', output, re.MULTILINE)
+    path_match = re.search(r'^path: \[([\-\d\s]+)\]', output, re.MULTILINE)
     rss_match = re.search(r'Max RSS memory:\s*(\d+)\s*KB', output)
-    first_time_match = re.search(r'Fime: ([\d.]+)', output)
+    first_time_match = re.search(r'^Fime:\s*([\d.]+)', output, re.MULTILINE)
 
     if not time_match or not memory_match:
         raise RuntimeError('missing time or memory in program output')
@@ -269,6 +283,12 @@ def parse_output(output):
         'max_lookahead_used': optional_int('max_lookahead_used'),
         'boundary_targets': parse_int_list(output, 'boundary_targets'),
         'boundary_answers': parse_int_list(output, 'boundary_answers'),
+        'boundary_ready_order': parse_int_list(output, 'boundary_ready_order'),
+        'segments_enqueued': optional_int('segments_enqueued'),
+        'connect_successes': optional_int('connect_successes'),
+        'connect_failures': optional_int('connect_failures'),
+        'repair_tasks': optional_int('repair_tasks'),
+        'merged_segments': optional_int('merged_segments'),
         'task_stage_time': optional_float('task_stage_time'),
         'tasks_per_thread': parse_int_list(output, 'tasks_per_thread'),
         'steal_attempts': optional_int('steal_attempts'),
@@ -288,7 +308,7 @@ def run_c(program_name, mode, p, writer=None, csv_file=None, base_answer=None, b
     cmd = ['/usr/bin/time', '-v', str(executable)] + program_args(mode, p)
     run_result = subprocess.run(cmd, capture_output=True, text=True)
     if run_result.returncode != 0:
-        print(f"run ERROR: {run_result.stderr}")
+        log(f"run ERROR for {program_name} ({mode}, {parameter_label(p)}): {run_result.stderr}")
         return None
 
     parsed = parse_output(run_result.stdout)
@@ -297,13 +317,13 @@ def run_c(program_name, mode, p, writer=None, csv_file=None, base_answer=None, b
     if base:
         return output_path
     if output_path is None:
-        print('[Run] Error: path_match None')
+        log(f"[Run] Error: path_match None for {program_name} ({mode}, {parameter_label(p)})")
         sys.exit(1)
     if len(output_path) != p['obserRouteLEN']:
-        print(f"[Run] Error: outputPath len Fault {len(output_path)}")
+        log(f"[Run] Error: outputPath len Fault {len(output_path)} for {program_name} ({mode}, {parameter_label(p)})")
         sys.exit(1)
     if base_answer is not None and len(output_path) != len(base_answer):
-        print(f"[Run] Error: outputPath len not equal base_answer {len(output_path)}")
+        log(f"[Run] Error: outputPath len not equal base_answer {len(output_path)} for {program_name} ({mode}, {parameter_label(p)})")
         sys.exit(1)
 
     acc_rate = None
@@ -340,6 +360,12 @@ def run_c(program_name, mode, p, writer=None, csv_file=None, base_answer=None, b
             parsed['avg_lookahead_used'],
             parsed['max_lookahead_used'],
             boundary_accuracy,
+            csv_list(parsed['boundary_ready_order']),
+            parsed['segments_enqueued'],
+            parsed['connect_successes'],
+            parsed['connect_failures'],
+            parsed['repair_tasks'],
+            parsed['merged_segments'],
             parsed['task_stage_time'],
             csv_list(parsed['tasks_per_thread']),
             parsed['steal_attempts'],
@@ -360,7 +386,9 @@ def csv_header():
         'MAX_THREADS', 'type', 'BeamSearchWidth', 'time', 'memory', 'RSSmemory',
         'accuracy', 'firsttime', 'boundary_total', 'boundary_converged',
         'boundary_fallback', 'avg_lookahead_used', 'max_lookahead_used',
-        'boundary_accuracy', 'task_stage_time', 'tasks_per_thread',
+        'boundary_accuracy', 'boundary_ready_order', 'segments_enqueued',
+        'connect_successes', 'connect_failures', 'repair_tasks',
+        'merged_segments', 'task_stage_time', 'tasks_per_thread',
         'steal_attempts', 'steal_successes', 'idle_loops',
         'active_time_per_thread', 'output',
     ]
@@ -377,6 +405,80 @@ def csv_header_matches(csv_filename):
             return False
 
 
+def archive_result_file(csv_filename, reason):
+    if not csv_filename.exists() or csv_filename.stat().st_size == 0:
+        return
+    archive_dir = csv_filename.parent / 'archive'
+    ensure_dir(archive_dir)
+    stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    archive_path = archive_dir / f'{csv_filename.stem}_{stamp}{csv_filename.suffix}'
+    csv_filename.replace(archive_path)
+    log(f'[Run] Archived old result file {csv_filename} -> {archive_path} ({reason})')
+
+
+def result_file_needs_archive(csv_filename, program_name):
+    if not csv_filename.exists() or csv_filename.stat().st_size == 0:
+        return False, None
+    with csv_filename.open('r', encoding='utf-8', newline='') as csv_file:
+        rows = [row for row in csv.reader(csv_file) if row]
+    if not rows:
+        return False, None
+
+    header_rows = [i for i, row in enumerate(rows) if row and row[0] == 'timestamp']
+    if len(header_rows) != 1:
+        return True, f'{len(header_rows)} header rows'
+    header = rows[header_rows[0]]
+    if header != csv_header():
+        return True, 'header schema mismatch'
+
+    index = {name: i for i, name in enumerate(header)}
+    for row in rows[header_rows[0] + 1:]:
+        if row and row[0] == 'timestamp':
+            return True, 'embedded header row'
+        if len(row) != len(header):
+            return True, f'bad row width {len(row)} != {len(header)}'
+        try:
+            total_time = float(row[index['time']]) if row[index['time']] else 0.0
+            first_time = float(row[index['firsttime']]) if row[index['firsttime']] else 0.0
+            task_time = float(row[index['task_stage_time']]) if row[index['task_stage_time']] else 0.0
+        except (KeyError, ValueError):
+            continue
+        if task_time > 1e-9 and total_time + 1e-9 < task_time:
+            return True, 'time smaller than task_stage_time, likely old parser bug'
+        if program_name in (PARAL_PROGRAM, 'FLASH-BS-paral') and task_time > 1e-9 and abs(total_time - first_time) < 1e-9:
+            return True, 'time equals firsttime for paral, likely old parser bug'
+    return False, None
+
+
+BS_BEAM_RATIOS = (1.0, 0.5, 0.25, 0.125)
+
+
+def is_bs_program(program_name):
+    return program_name.startswith('FLASH-BS') or program_name.startswith('FLASH_BS')
+
+
+def beam_widths_for_k(k_state):
+    widths = []
+    for ratio in BS_BEAM_RATIOS:
+        width = max(1, int(round(k_state * ratio)))
+        if width > k_state:
+            width = k_state
+        if width not in widths:
+            widths.append(width)
+    return widths
+
+
+def program_parameter_variants(program_name, p):
+    if not is_bs_program(program_name):
+        return [p]
+    variants = []
+    for width in beam_widths_for_k(p['K_STATE']):
+        p_variant = copy.deepcopy(p)
+        p_variant['BeamSearchWidth'] = width
+        variants.append(p_variant)
+    return variants
+
+
 def run_one_parameter(mode, p, programs):
     paths = build_paths(mode)
     check_and_generate_data(mode, p, paths['data_path'])
@@ -387,22 +489,32 @@ def run_one_parameter(mode, p, programs):
         if mode == 'real':
             p_curr['n_idx'] = n_idx
 
+        log(f"[Run] Base start mode={mode} {parameter_label(p_curr)}")
         base_answer = run_c('vanilla Viterbi', mode, p_curr, base=True)
         if base_answer is None or len(base_answer) != p_curr['obserRouteLEN']:
-            print('base ERROR')
+            log(f"base ERROR ({mode}, {parameter_label(p_curr)})")
             return
         if any(a < 0 for a in base_answer):
-            print('base ERROR ele <= 0')
+            log(f"base ERROR ele <= 0 ({mode}, {parameter_label(p_curr)})")
             return
 
         for program_name in programs:
             csv_filename = paths['result_path'] / f'{program_name}_result.csv'
+            needs_archive, archive_reason = result_file_needs_archive(csv_filename, program_name)
+            if needs_archive:
+                archive_result_file(csv_filename, archive_reason)
             header_ok = csv_header_matches(csv_filename)
             with csv_filename.open('a', encoding='utf-8', newline='') as csv_file:
                 writer = csv.writer(csv_file)
                 if not header_ok:
                     writer.writerow(csv_header())
-                run_c(program_name, mode, p_curr, writer, csv_file, base_answer)
+                for p_program in program_parameter_variants(program_name, p_curr):
+                    log(f"[Run] Program start {program_name} mode={mode} {parameter_label(p_program)} beam={p_program.get('BeamSearchWidth')}")
+                    result = run_c(program_name, mode, p_program, writer, csv_file, base_answer)
+                    if result is None:
+                        log(f"[Run] Program failed {program_name} mode={mode} {parameter_label(p_program)} beam={p_program.get('BeamSearchWidth')}")
+                    else:
+                        log(f"[Run] Program done {program_name} mode={mode} {parameter_label(p_program)} beam={p_program.get('BeamSearchWidth')}")
 
 
 PARAMETER_FIELDS = [
@@ -529,8 +641,12 @@ def run_experiments(mode, config=None, programs=None, parameters=None):
     if parameters is None:
         parameters = build_default_parameters(mode, config)
 
-    for p in parameters:
-        run_one_parameter(mode, normalized_parameter(p, mode), programs)
+    log(f"[Run] Mode start {mode}: programs={','.join(programs)} parameters={len(parameters)}")
+    for index, p in enumerate(parameters, start=1):
+        p_norm = normalized_parameter(p, mode)
+        log(f"[Run] Parameter {index}/{len(parameters)} mode={mode} {parameter_label(p_norm)}")
+        run_one_parameter(mode, p_norm, programs)
+    log(f"[Run] Mode done {mode}")
 
 
 def parse_programs(raw):
@@ -560,6 +676,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     programs = parse_programs(args.programs)
+    log(f"[Run] Runner start mode={args.mode} programs={','.join(programs)} smoke={args.smoke}")
     for mode in selected_modes(args.mode):
         config = copy.deepcopy(RUN_CONFIGS[mode])
         config['base_parameter']['force_generate'] = args.force_generate
@@ -572,7 +689,12 @@ def main(argv=None):
                 p.update({'K_STATE': 512, 'obserRouteLEN': 32, 'BeamSearchWidth': 512, 'MAX_THREADS': 4, 'N': 2})
             parameters = [p]
         run_experiments(mode, config, programs, parameters)
+    log('[Run] Runner done')
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except Exception as exc:
+        log(f'[Run] FATAL: {exc!r}')
+        raise
