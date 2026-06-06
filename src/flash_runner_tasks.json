@@ -1,0 +1,381 @@
+{
+  "description": "Formal FLASH journal experiment tasks for src/flash_runner.py.",
+  "default_tasks": [
+    "smoke_simu"
+  ],
+  "tasks": {
+    "smoke_simu": {
+      "mode": "simu",
+      "programs": [
+        "FLASH-paral-unified",
+        "FLASH-BS-paral-unified"
+      ],
+      "parameters": [
+        {
+          "K_STATE": 32,
+          "T_STATE": 50,
+          "obserRouteLEN": 512,
+          "MAX_THREADS": 4,
+          "BeamSearchWidth": 32,
+          "type": "rand",
+          "seed": 26,
+          "N": 1,
+          "BeamSearchWidths": [
+            32
+          ]
+        }
+      ]
+    },
+    "flash_ablation": {
+      "mode": "simu",
+      "programs": [
+        "FLASH-base",
+        "FLASH-opt",
+        "FLASH-nolock",
+        "FLASH-ws",
+        "FLASH-paral",
+        "FLASH-paral-unified"
+      ],
+      "parameters": [
+        {
+          "K_STATE": 512,
+          "T_STATE": 50,
+          "obserRouteLEN": 512,
+          "MAX_THREADS": 8,
+          "BeamSearchWidth": 512,
+          "type": "rand",
+          "seed": 26
+        }
+      ]
+    },
+    "bs_ablation": {
+      "mode": "simu",
+      "programs": [
+        "FLASH-BS-base",
+        "FLASH-BS-opt",
+        "FLASH-BS-nolock",
+        "FLASH-BS-ws",
+        "FLASH-BS-paral",
+        "FLASH-BS-paral-unified"
+      ],
+      "parameters": [
+        {
+          "K_STATE": 512,
+          "T_STATE": 50,
+          "obserRouteLEN": 512,
+          "MAX_THREADS": 8,
+          "BeamSearchWidth": 512,
+          "type": "rand",
+          "seed": 26
+        }
+      ]
+    },
+    "thread_scaling": {
+      "mode": "simu",
+      "programs": [
+        "FLASH-ws",
+        "FLASH-paral",
+        "FLASH-paral-unified",
+        "FLASH-BS-ws",
+        "FLASH-BS-paral",
+        "FLASH-BS-paral-unified"
+      ],
+      "sweeps": [
+        {
+          "name": "threads_at_K512_T512",
+          "base_parameter": {
+            "K_STATE": 512,
+            "T_STATE": 50,
+            "obserRouteLEN": 512,
+            "BeamSearchWidth": 512,
+            "type": "rand",
+            "seed": 26
+          },
+          "grid": {
+            "MAX_THREADS": [
+              1,
+              2,
+              4,
+              8,
+              16,
+              32
+            ]
+          }
+        }
+      ]
+    },
+    "k_sweep": {
+      "mode": "simu",
+      "programs": [
+        "FLASH-opt",
+        "FLASH-ws",
+        "FLASH-paral",
+        "FLASH-paral-unified",
+        "FLASH-BS-opt",
+        "FLASH-BS-ws",
+        "FLASH-BS-paral",
+        "FLASH-BS-paral-unified"
+      ],
+      "sweeps": [
+        {
+          "name": "K_at_T512_threads8",
+          "base_parameter": {
+            "T_STATE": 50,
+            "obserRouteLEN": 512,
+            "MAX_THREADS": 8,
+            "type": "rand",
+            "seed": 26
+          },
+          "grid": {
+            "K_STATE": [
+              32,
+              64,
+              128,
+              256,
+              512,
+              1024,
+              2048
+            ]
+          }
+        }
+      ]
+    },
+    "t_sweep": {
+      "mode": "simu",
+      "programs": [
+        "FLASH-opt",
+        "FLASH-ws",
+        "FLASH-paral",
+        "FLASH-paral-unified",
+        "FLASH-BS-opt",
+        "FLASH-BS-ws",
+        "FLASH-BS-paral",
+        "FLASH-BS-paral-unified"
+      ],
+      "sweeps": [
+        {
+          "name": "T_at_K512_threads8",
+          "base_parameter": {
+            "K_STATE": 512,
+            "T_STATE": 50,
+            "MAX_THREADS": 8,
+            "BeamSearchWidth": 512,
+            "type": "rand",
+            "seed": 26
+          },
+          "grid": {
+            "obserRouteLEN": [
+              32,
+              64,
+              128,
+              256,
+              512,
+              1024,
+              2048,
+              4096
+            ]
+          }
+        }
+      ]
+    },
+    "bs_beam_sweep": {
+      "mode": "simu",
+      "programs": [
+        "FLASH-BS-base",
+        "FLASH-BS-opt",
+        "FLASH-BS-ws",
+        "FLASH-BS-paral",
+        "FLASH-BS-paral-unified"
+      ],
+      "parameters": [
+        {
+          "K_STATE": 512,
+          "T_STATE": 50,
+          "obserRouteLEN": 512,
+          "MAX_THREADS": 8,
+          "BeamSearchWidth": 512,
+          "type": "rand",
+          "seed": 26
+        }
+      ]
+    },
+    "warmup_sweep": {
+      "mode": "simu",
+      "programs": [
+        "FLASH-paral",
+        "FLASH-paral-unified",
+        "FLASH-BS-paral",
+        "FLASH-BS-paral-unified"
+      ],
+      "sweeps": [
+        {
+          "name": "warmup_at_K512_T512",
+          "base_parameter": {
+            "K_STATE": 512,
+            "T_STATE": 50,
+            "obserRouteLEN": 512,
+            "MAX_THREADS": 8,
+            "BeamSearchWidth": 512,
+            "type": "rand",
+            "seed": 26
+          },
+          "grid": {
+            "SW_WARM_UP": [
+              0,
+              5,
+              10,
+              20,
+              30,
+              50,
+              80,
+              100
+            ],
+            "SW_LOOK_AHEAD": [
+              30
+            ]
+          }
+        }
+      ]
+    },
+    "lookahead_sweep": {
+      "mode": "simu",
+      "programs": [
+        "FLASH-paral",
+        "FLASH-paral-unified",
+        "FLASH-BS-paral",
+        "FLASH-BS-paral-unified"
+      ],
+      "sweeps": [
+        {
+          "name": "lookahead_at_K512_T512",
+          "base_parameter": {
+            "K_STATE": 512,
+            "T_STATE": 50,
+            "obserRouteLEN": 512,
+            "MAX_THREADS": 8,
+            "BeamSearchWidth": 512,
+            "type": "rand",
+            "seed": 26
+          },
+          "grid": {
+            "SW_WARM_UP": [
+              30
+            ],
+            "SW_LOOK_AHEAD": [
+              10,
+              20,
+              30,
+              50,
+              80,
+              100
+            ]
+          }
+        }
+      ]
+    },
+    "repair_smoke": {
+      "mode": "simu",
+      "programs": [
+        "FLASH-paral-unified",
+        "FLASH-BS-paral-unified"
+      ],
+      "parameters": [
+        {
+          "K_STATE": 32,
+          "T_STATE": 32,
+          "obserRouteLEN": 128,
+          "MAX_THREADS": 4,
+          "BeamSearchWidth": 4,
+          "type": "narrow_channel",
+          "seed": 901,
+          "generator": "failure_case",
+          "SW_WARM_UP": 5,
+          "SW_LOOK_AHEAD": 5,
+          "BeamSearchWidths": [
+            4
+          ]
+        },
+        {
+          "K_STATE": 32,
+          "T_STATE": 32,
+          "obserRouteLEN": 128,
+          "MAX_THREADS": 4,
+          "BeamSearchWidth": 4,
+          "type": "periodic_switch",
+          "seed": 902,
+          "generator": "failure_case",
+          "SW_WARM_UP": 5,
+          "SW_LOOK_AHEAD": 5,
+          "clusters": 4,
+          "BeamSearchWidths": [
+            4
+          ]
+        }
+      ]
+    },
+    "real_smoke": {
+      "mode": "real",
+      "programs": [
+        "FLASH-paral",
+        "FLASH-paral-unified",
+        "FLASH-BS-paral",
+        "FLASH-BS-paral-unified"
+      ],
+      "parameters": [
+        {
+          "K_STATE": 512,
+          "obserRouteLEN": 32,
+          "MAX_THREADS": 4,
+          "BeamSearchWidth": 512,
+          "type": "real",
+          "sample_mode": "connected",
+          "N": 2,
+          "seed": 26,
+          "BeamSearchWidths": [
+            512
+          ]
+        }
+      ]
+    },
+    "real_scaling": {
+      "mode": "real",
+      "programs": [
+        "FLASH-ws",
+        "FLASH-paral",
+        "FLASH-paral-unified",
+        "FLASH-BS-ws",
+        "FLASH-BS-paral",
+        "FLASH-BS-paral-unified"
+      ],
+      "sweeps": [
+        {
+          "name": "real_K_T",
+          "base_parameter": {
+            "MAX_THREADS": 8,
+            "type": "real",
+            "sample_mode": "connected",
+            "N": 10,
+            "seed": 26
+          },
+          "grid": {
+            "K_STATE": [
+              32,
+              64,
+              128,
+              256,
+              512,
+              1024
+            ],
+            "obserRouteLEN": [
+              128,
+              256,
+              512,
+              1024,
+              2048
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

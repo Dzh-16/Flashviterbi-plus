@@ -1,5 +1,7 @@
 import copy
 import csv
+import itertools
+import json
 import math
 import os
 import re
@@ -10,6 +12,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PARAL_PROGRAM = 'FLASH-paral'
+DEFAULT_TASK_CONFIG = PROJECT_ROOT / 'src' / 'flash_runner_tasks.json'
 FORMAL_FLASH_PROGRAMS = ['FLASH-base', 'FLASH-opt', 'FLASH-nolock', 'FLASH-ws', 'FLASH-paral', 'FLASH-paral-unified']
 FORMAL_BS_PROGRAMS = ['FLASH-BS-base', 'FLASH-BS-opt', 'FLASH-BS-nolock', 'FLASH-BS-ws', 'FLASH-BS-paral', 'FLASH-BS-paral-unified']
 FORMAL_ALL_PROGRAMS = FORMAL_FLASH_PROGRAMS + FORMAL_BS_PROGRAMS
@@ -86,7 +89,6 @@ def build_paths(mode):
 
 
 def check_and_generate_simu_data(p, data_path):
-    generator_script = path_for('src', 'generator', 'rand_input_generator.py')
     suffix = simu_suffix(p)
     required_prefixes = ['A', 'B', 'Pi', 'ob']
     files_missing = any(not (data_path / f'{prefix}_{suffix}.txt').exists() for prefix in required_prefixes)
@@ -95,16 +97,35 @@ def check_and_generate_simu_data(p, data_path):
         return
 
     log(f"[Run] Generating simu data for suffix: {suffix} ...")
-    cmd = [
-        sys.executable, str(generator_script),
-        '-s', str(p['seed']),
-        '-n', str(p.get('T_STATE', 50)),
-        '-K', str(p['K_STATE']),
-        '-T', str(p['obserRouteLEN']),
-        '-pA', str(p['pA']),
-        '-pB', str(p['pB']),
-        '--type', p['type'],
-    ]
+    if p.get('generator') == 'failure_case':
+        generator_script = path_for('src', 'generator', 'failure_case_generator.py')
+        cmd = [
+            sys.executable, str(generator_script),
+            '--scheme', p['type'],
+            '-s', str(p['seed']),
+            '-n', str(p.get('T_STATE', 50)),
+            '-K', str(p['K_STATE']),
+            '-T', str(p['obserRouteLEN']),
+            '--threads', str(p.get('MAX_THREADS', 1)),
+            '--warm-up', str(p.get('SW_WARM_UP', 5)),
+            '--look-ahead', str(p.get('SW_LOOK_AHEAD', 5)),
+            '--pA', str(p['pA']),
+            '--pB', str(p['pB']),
+        ]
+        if p['type'] == 'periodic_switch':
+            cmd.extend(['--clusters', str(p.get('clusters', 4))])
+    else:
+        generator_script = path_for('src', 'generator', 'rand_input_generator.py')
+        cmd = [
+            sys.executable, str(generator_script),
+            '-s', str(p['seed']),
+            '-n', str(p.get('T_STATE', 50)),
+            '-K', str(p['K_STATE']),
+            '-T', str(p['obserRouteLEN']),
+            '-pA', str(p['pA']),
+            '-pB', str(p['pB']),
+            '--type', p['type'],
+        ]
     subprocess.run(cmd, check=True)
     log('[Run] Simu data generation complete.')
 
@@ -151,6 +172,12 @@ def replace_common_macros(content, mode, p, data_path):
     data_mode = 'FLASH_DATA_MODE_REAL' if mode == 'real' else 'FLASH_DATA_MODE_SIMU'
     t_state = p['obserRouteLEN'] if mode == 'real' else p.get('T_STATE', 50)
     sw_size = int(math.log(p['K_STATE'], 2) + 1) * 5
+    sw_warm_up = p.get('SW_WARM_UP')
+    sw_look_ahead = p.get('SW_LOOK_AHEAD')
+    if sw_warm_up is None:
+        sw_warm_up = sw_size
+    if sw_look_ahead is None:
+        sw_look_ahead = sw_size
     suffix = simu_suffix(p)
     data_path_literal = str(data_path) + os.sep
 
@@ -160,8 +187,8 @@ def replace_common_macros(content, mode, p, data_path):
         (r'#define T_STATE \d+', f'#define T_STATE {t_state}'),
         (r'#define obserRouteLEN \d+', f"#define obserRouteLEN {p['obserRouteLEN']}"),
         (r'#define MAX_THREADS \d+', f"#define MAX_THREADS {p['MAX_THREADS']}"),
-        (r'#define SW_WARM_UP \d+', f'#define SW_WARM_UP {sw_size}'),
-        (r'#define SW_LOOK_AHEAD \d+', f'#define SW_LOOK_AHEAD {sw_size}'),
+        (r'#define SW_WARM_UP \d+', f'#define SW_WARM_UP {sw_warm_up}'),
+        (r'#define SW_LOOK_AHEAD \d+', f'#define SW_LOOK_AHEAD {sw_look_ahead}'),
         (r'#define BEAM_SEARCH_WIDTH [^\n]+', f"#define BEAM_SEARCH_WIDTH {p.get('BeamSearchWidth', p['K_STATE'])}"),
         (r'const char data_path\[\] = DATA_PATH_LITERAL;', f'const char data_path[] = "{data_path_literal}";'),
         (r'const char data_suffix\[\] = DATA_SUFFIX_LITERAL;', f'const char data_suffix[] = "{suffix}";'),
@@ -298,7 +325,7 @@ def parse_output(output):
     }
 
 
-def run_c(program_name, mode, p, writer=None, csv_file=None, base_answer=None, base=False):
+def run_c(program_name, mode, p, writer=None, csv_file=None, base_answer=None, base=False, task_name=None, sweep_name=None):
     paths = build_paths(mode)
     modified_name, modified_source = materialize_source(program_name, mode, p, paths)
     executable = compile_program(program_name, modified_name, modified_source, paths)
@@ -341,6 +368,8 @@ def run_c(program_name, mode, p, writer=None, csv_file=None, base_answer=None, b
             type_str = f"{p['type']}_{p.get('n_idx', 1)}"
         row = [
             datetime.now().strftime('%m-%d %H:%M:%S'),
+            task_name or p.get('task_name') or 'manual',
+            sweep_name or p.get('sweep_name') or 'manual',
             p['K_STATE'],
             p.get('T_STATE') or p['obserRouteLEN'],
             p['obserRouteLEN'],
@@ -349,6 +378,8 @@ def run_c(program_name, mode, p, writer=None, csv_file=None, base_answer=None, b
             p.get('MAX_THREADS', 'N/A'),
             type_str,
             p.get('BeamSearchWidth', 'N/A'),
+            p.get('SW_WARM_UP'),
+            p.get('SW_LOOK_AHEAD'),
             parsed['time'],
             parsed['memory'],
             parsed['rss'],
@@ -382,8 +413,9 @@ def run_c(program_name, mode, p, writer=None, csv_file=None, base_answer=None, b
 
 def csv_header():
     return [
-        'timestamp', 'K_STATE', 'T_STATE', 'obserRouteLEN', 'probA', 'probB',
-        'MAX_THREADS', 'type', 'BeamSearchWidth', 'time', 'memory', 'RSSmemory',
+        'timestamp', 'task_name', 'sweep_name', 'K_STATE', 'T_STATE', 'obserRouteLEN', 'probA', 'probB',
+        'MAX_THREADS', 'type', 'BeamSearchWidth', 'SW_WARM_UP', 'SW_LOOK_AHEAD',
+        'time', 'memory', 'RSSmemory',
         'accuracy', 'firsttime', 'boundary_total', 'boundary_converged',
         'boundary_fallback', 'avg_lookahead_used', 'max_lookahead_used',
         'boundary_accuracy', 'boundary_ready_order', 'segments_enqueued',
@@ -471,15 +503,19 @@ def beam_widths_for_k(k_state):
 def program_parameter_variants(program_name, p):
     if not is_bs_program(program_name):
         return [p]
+    configured_widths = p.get('BeamSearchWidths')
+    widths = configured_widths if configured_widths is not None else beam_widths_for_k(p['K_STATE'])
+    if not isinstance(widths, list):
+        widths = [widths]
     variants = []
-    for width in beam_widths_for_k(p['K_STATE']):
+    for width in widths:
         p_variant = copy.deepcopy(p)
         p_variant['BeamSearchWidth'] = width
         variants.append(p_variant)
     return variants
 
 
-def run_one_parameter(mode, p, programs):
+def run_one_parameter(mode, p, programs, task_name=None, sweep_name=None):
     paths = build_paths(mode)
     check_and_generate_data(mode, p, paths['data_path'])
 
@@ -490,7 +526,7 @@ def run_one_parameter(mode, p, programs):
             p_curr['n_idx'] = n_idx
 
         log(f"[Run] Base start mode={mode} {parameter_label(p_curr)}")
-        base_answer = run_c('vanilla Viterbi', mode, p_curr, base=True)
+        base_answer = run_c('vanilla Viterbi', mode, p_curr, base=True, task_name=task_name, sweep_name=sweep_name)
         if base_answer is None or len(base_answer) != p_curr['obserRouteLEN']:
             log(f"base ERROR ({mode}, {parameter_label(p_curr)})")
             return
@@ -510,7 +546,7 @@ def run_one_parameter(mode, p, programs):
                     writer.writerow(csv_header())
                 for p_program in program_parameter_variants(program_name, p_curr):
                     log(f"[Run] Program start {program_name} mode={mode} {parameter_label(p_program)} beam={p_program.get('BeamSearchWidth')}")
-                    result = run_c(program_name, mode, p_program, writer, csv_file, base_answer)
+                    result = run_c(program_name, mode, p_program, writer, csv_file, base_answer, task_name=task_name, sweep_name=sweep_name)
                     if result is None:
                         log(f"[Run] Program failed {program_name} mode={mode} {parameter_label(p_program)} beam={p_program.get('BeamSearchWidth')}")
                     else:
@@ -525,11 +561,18 @@ PARAMETER_FIELDS = [
     'pB',
     'MAX_THREADS',
     'BeamSearchWidth',
+    'BeamSearchWidths',
+    'SW_WARM_UP',
+    'SW_LOOK_AHEAD',
     'type',
     'seed',
     'sample_mode',
     'N',
     'force_generate',
+    'task_name',
+    'sweep_name',
+    'generator',
+    'clusters',
 ]
 
 RUN_CONFIGS = {
@@ -628,7 +671,149 @@ def build_default_parameters(mode, config):
     return parameters
 
 
-def run_experiments(mode, config=None, programs=None, parameters=None):
+def resolve_programs(raw):
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return parse_programs(raw)
+    if isinstance(raw, list):
+        programs = []
+        for item in raw:
+            programs.extend(parse_programs(item) if isinstance(item, str) else [item])
+        return programs
+    raise ValueError(f'programs must be a string or list, got {type(raw).__name__}')
+
+
+def selected_modes_from_config(raw):
+    if raw is None:
+        return ['simu']
+    if isinstance(raw, str):
+        return selected_modes(raw)
+    modes = []
+    for mode in raw:
+        modes.extend(selected_modes(mode))
+    return modes
+
+
+def merge_parameter(base, override):
+    merged = copy.deepcopy(base)
+    for key, value in (override or {}).items():
+        merged[key] = value
+    return merged
+
+
+def expand_grid(base, grid, sweep_name=None):
+    if not grid:
+        return [copy.deepcopy(base)]
+    keys = list(grid.keys())
+    values = []
+    for key in keys:
+        raw_values = grid[key]
+        if not isinstance(raw_values, list):
+            raw_values = [raw_values]
+        values.append(raw_values)
+
+    parameters = []
+    for combo in itertools.product(*values):
+        p = copy.deepcopy(base)
+        for key, value in zip(keys, combo):
+            p[key] = value
+        if sweep_name is not None:
+            p['sweep_name'] = sweep_name
+        parameters.append(p)
+    return parameters
+
+
+def expand_task_parameters(mode, task):
+    mode_config = RUN_CONFIGS[mode]
+    task_base = merge_parameter(mode_config['base_parameter'], task.get('base_parameter'))
+    parameters = []
+
+    for item in task.get('parameters', []):
+        p = merge_parameter(task_base, item)
+        p.setdefault('sweep_name', 'explicit')
+        parameters.append(p)
+
+    for sweep in task.get('sweeps', []):
+        sweep_name = sweep.get('name', 'grid')
+        sweep_base = merge_parameter(task_base, sweep.get('base_parameter'))
+        parameters.extend(expand_grid(sweep_base, sweep.get('grid', {}), sweep_name=sweep_name))
+
+    if task.get('use_default_sweeps', False):
+        synthetic_config = copy.deepcopy(mode_config)
+        synthetic_config['base_parameter'] = task_base
+        parameters.extend(build_default_parameters(mode, synthetic_config))
+
+    if not parameters:
+        parameters = build_default_parameters(mode, mode_config)
+        for p in parameters:
+            p.setdefault('sweep_name', 'default_sweeps')
+
+    return parameters
+
+
+def load_task_config(config_path):
+    path = Path(config_path)
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    with path.open('r', encoding='utf-8') as config_file:
+        config = json.load(config_file)
+    if 'tasks' not in config or not isinstance(config['tasks'], dict):
+        raise ValueError(f'{path} must contain a "tasks" object')
+    return config, path
+
+
+def select_task_names(config, requested):
+    available = config['tasks']
+    if not requested:
+        default_tasks = config.get('default_tasks')
+        if default_tasks:
+            return default_tasks if isinstance(default_tasks, list) else [default_tasks]
+        return list(available.keys())
+
+    names = []
+    for chunk in requested:
+        names.extend(item.strip() for item in chunk.split(',') if item.strip())
+    for name in names:
+        if name not in available:
+            supported = ', '.join(sorted(available))
+            raise ValueError(f'unknown task {name!r}; supported tasks: {supported}')
+    return names
+
+
+def apply_force_generate(parameters, force_generate):
+    if not force_generate:
+        return parameters
+    patched = []
+    for p in parameters:
+        p_curr = copy.deepcopy(p)
+        p_curr['force_generate'] = True
+        patched.append(p_curr)
+    return patched
+
+
+def run_configured_tasks(config_path, requested_tasks, force_generate=False):
+    task_config, resolved_path = load_task_config(config_path)
+    task_names = select_task_names(task_config, requested_tasks)
+    log(f"[Run] Loaded task config {resolved_path}")
+    log(f"[Run] Selected tasks: {','.join(task_names)}")
+
+    for task_name in task_names:
+        task = task_config['tasks'][task_name]
+        modes = selected_modes_from_config(task.get('mode', task.get('modes', 'simu')))
+        log(f"[Run] Task start {task_name} modes={','.join(modes)}")
+        for mode in modes:
+            programs = resolve_programs(task.get('programs')) or RUN_CONFIGS[mode]['programs']
+            parameters = expand_task_parameters(mode, task)
+            parameters = apply_force_generate(parameters, force_generate)
+            for p in parameters:
+                p.setdefault('task_name', task_name)
+            log(f"[Run] Task {task_name} mode={mode} programs={','.join(programs)} parameters={len(parameters)}")
+            run_experiments(mode, RUN_CONFIGS[mode], programs, parameters, task_name=task_name)
+        log(f"[Run] Task done {task_name}")
+
+
+def run_experiments(mode, config=None, programs=None, parameters=None, task_name=None):
     if config is None:
         config = RUN_CONFIGS[mode]
     if programs is None:
@@ -645,7 +830,7 @@ def run_experiments(mode, config=None, programs=None, parameters=None):
     for index, p in enumerate(parameters, start=1):
         p_norm = normalized_parameter(p, mode)
         log(f"[Run] Parameter {index}/{len(parameters)} mode={mode} {parameter_label(p_norm)}")
-        run_one_parameter(mode, p_norm, programs)
+        run_one_parameter(mode, p_norm, programs, task_name=task_name or p_norm.get('task_name'), sweep_name=p_norm.get('sweep_name'))
     log(f"[Run] Mode done {mode}")
 
 
@@ -673,7 +858,16 @@ def main(argv=None):
     parser.add_argument('--programs', default='all', help='all, flash, bs, or comma-separated program names.')
     parser.add_argument('--smoke', action='store_true', help='Run a tiny built-in smoke set instead of full sweeps.')
     parser.add_argument('--force-generate', action='store_true', help='Regenerate input data even if files exist.')
+    parser.add_argument('--config', help=f'JSON task config path. Default task config: {DEFAULT_TASK_CONFIG}')
+    parser.add_argument('--task', action='append', help='Task name from --config. Can be repeated or comma-separated.')
     args = parser.parse_args(argv)
+
+    if args.config or args.task:
+        config_path = args.config or DEFAULT_TASK_CONFIG
+        log(f"[Run] Runner start config={config_path} tasks={args.task or 'default'}")
+        run_configured_tasks(config_path, args.task, args.force_generate)
+        log('[Run] Runner done')
+        return
 
     programs = parse_programs(args.programs)
     log(f"[Run] Runner start mode={args.mode} programs={','.join(programs)} smoke={args.smoke}")

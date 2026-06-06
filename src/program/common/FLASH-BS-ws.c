@@ -497,7 +497,7 @@ void nvviterNdivide(int L, int R, int *N, int *midpoint, element H[2][(*N)-1][Be
     if(L == 0 && R == obserRouteLEN-1)
     {
         score = H[cur][1][1].Value; arg = 0;
-        for(register int i = BeamSearchWidth / 2+1; i < BeamSearchWidth; ++i)
+        for(register int i = 1; i < BeamSearchWidth; ++i)
         {
             if(H[cur][1][i+1].Value > score)
                 arg = i, score = H[cur][1][i+1].Value;
@@ -576,7 +576,7 @@ void nvviter(int L, int R, int midpoint, element H[2][BeamSearchWidth+1])
     if(L == 0 && R == obserRouteLEN-1)
     {
         score = H[cur][1].Value; arg = 0;
-        for(register int i = BeamSearchWidth / 2+1; i < BeamSearchWidth; ++i)
+        for(register int i = 1; i < BeamSearchWidth; ++i)
         {
             if(H[cur][i+1].Value > score)
                 arg = i, score = H[cur][i+1].Value;

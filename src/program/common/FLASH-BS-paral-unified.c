@@ -634,7 +634,7 @@ void nvviter(int L, int R, int midpoint, element H[2][BeamSearchWidth+1])
     if(L == 0 && R == obserRouteLEN-1)
     {
         score = H[cur][1].Value; arg = 0;
-        for(register int i = BeamSearchWidth / 2+1; i < BeamSearchWidth; ++i)
+        for(register int i = 1; i < BeamSearchWidth; ++i)
         {
             if(H[cur][i+1].Value > score)
                 arg = i, score = H[cur][i+1].Value;
@@ -739,7 +739,7 @@ static int nvviter_ndivide_checked(int L, int R, int segment_total, int *midpoin
 
     score = H[cur][0][1].Value;
     arg = 0;
-    for (int i = BeamSearchWidth / 2 + 1; i < BeamSearchWidth; ++i) {
+    for (int i = 1; i < BeamSearchWidth; ++i) {
         if (H[cur][0][i + 1].Value > score) {
             arg = i;
             score = H[cur][0][i + 1].Value;
@@ -1031,7 +1031,7 @@ static void run_boundary_task(UnifiedTask *task) {
         if (current_idx >= target && target == obserRouteLEN - 1) {
             score = H[cur][1].Value;
             arg_max = 0;
-            for (int i = BeamSearchWidth / 2 + 1; i < BeamSearchWidth; ++i) {
+            for (int i = 1; i < BeamSearchWidth; ++i) {
                 if (H[cur][i + 1].Value > score) {
                     arg_max = i;
                     score = H[cur][i + 1].Value;

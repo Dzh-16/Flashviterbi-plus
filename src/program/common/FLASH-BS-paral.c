@@ -480,7 +480,7 @@ void nvviter(int L, int R, int midpoint, element H[2][BeamSearchWidth+1])
     if(L == 0 && R == obserRouteLEN-1)
     {
         score = H[cur][1].Value; arg = 0;
-        for(register int i = BeamSearchWidth / 2+1; i < BeamSearchWidth; ++i)
+        for(register int i = 1; i < BeamSearchWidth; ++i)
         {
             if(H[cur][i+1].Value > score)
                 arg = i, score = H[cur][i+1].Value;
@@ -607,7 +607,7 @@ void* sw_worker(void* arg) {
     // 极其罕见的不收敛情况 (走到尽头)：采用回退机制 (与 Code1 nvviter 机制一致)
     score = H[cur][1].Value; 
     arg_max = 0;
-    for (register int i = BeamSearchWidth / 2 + 1; i < BeamSearchWidth; ++i) {
+    for (register int i = 1; i < BeamSearchWidth; ++i) {
         if (H[cur][i+1].Value > score) {
             arg_max = i; 
             score = H[cur][i+1].Value;
