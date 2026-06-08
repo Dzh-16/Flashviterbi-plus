@@ -80,6 +80,7 @@ typedef struct
     pthread_cond_t  cond;
     pthread_t threads[MAX_THREADS];
     int qH, qT;
+    int working;
     int shutdown;
 } ThreadPool;
 
@@ -304,6 +305,25 @@ static inline void printAns(VIT *vit)
     printf("memory: %d\n",vit->memory_bytes);
 }
 
+static int answer_states_valid(void)
+{
+    for (int i = 0; i < obserRouteLEN; ++i) {
+        if (vit->Ans[i] < 0 || vit->Ans[i] >= K_STATE) return 0;
+    }
+    return 1;
+}
+
+static int ndivide_boundaries_valid(int N, int *midpoint)
+{
+    int end_state = vit->Ans[obserRouteLEN - 1];
+    if (end_state < 0 || end_state >= K_STATE) return 0;
+    for (int i = 0; i + 1 < N; ++i) {
+        int state = vit->Ans[midpoint[i]];
+        if (state < 0 || state >= K_STATE) return 0;
+    }
+    return 1;
+}
+
 void nvviterNdivide(int L, int R, int *N, int *midpoint, element H[2][(*N)-1][BeamSearchWidth+1])
 {
     int T = vit->Obroute[L];
@@ -438,6 +458,25 @@ void nvviter(int L, int R, int midpoint, element H[2][BeamSearchWidth+1])
             generate_state_heap(tmp, i, &Hpre, -1);
         }
     }
+    if (L == R)
+    {
+        if (L == 0 || vit->Ans[L] < 0 || vit->Ans[L] >= K_STATE)
+        {
+            int total = (int)H[0][0].Value;
+            if (total > 0)
+            {
+                int best = 1;
+                for (register int i = 2; i <= total; ++i)
+                {
+                    if (H[0][i].Value > H[0][best].Value) best = i;
+                }
+                if (H[0][best].State >= 0 && H[0][best].State < K_STATE)
+                    vit->Ans[L] = H[0][best].State;
+            }
+        }
+        return;
+    }
+
 
     register ElementType score, tmp, ktmp;
     register int arg, cur = 0;
@@ -506,24 +545,23 @@ void *worker(void *arg)
         }
 
         int L = vit->Q[++(pool->qT)].L, R = vit->Q[pool->qT].R;
-        if((pool->qT) == obserRouteLEN-2)
-            pool->shutdown = 1;
+        pool->working++;
 
         pthread_mutex_unlock(&pool->lock);
 
         int mid = (L + R) >> 1;
         nvviter(L, R, mid, H);
 
-        if (R <= L + 1) {
-            pthread_cond_broadcast(&(pool->cond));
-            continue;
-        }
-
         pthread_mutex_lock(&pool->lock);
 
-        vit->Q[++(pool->qH)].L = L, vit->Q[pool->qH].R = mid;
-        if(R > mid + 1)
-            vit->Q[++(pool->qH)].L = mid+1, vit->Q[pool->qH].R = R;
+        if (R > L + 1) {
+            vit->Q[++(pool->qH)].L = L, vit->Q[pool->qH].R = mid;
+            if(R > mid + 1)
+                vit->Q[++(pool->qH)].L = mid+1, vit->Q[pool->qH].R = R;
+        }
+        pool->working--;
+        if (pool->qH == pool->qT && pool->working == 0)
+            pool->shutdown = 1;
         
         pthread_mutex_unlock(&pool->lock);
         
@@ -540,6 +578,7 @@ static inline void addQ(int *qH, int L, int R)
 static inline void ThreadPoolInit()
 {
     pool.shutdown = 0;
+    pool.working = 0;
     pthread_mutex_init(&pool.lock, NULL);
     pthread_cond_init(&pool.cond, NULL);
 
@@ -562,6 +601,7 @@ static inline void ThreadPoolDestory()
 void calc()
 {
     int N = MAX_THREADS;
+    for (int i = 0; i < obserRouteLEN; ++i) vit->Ans[i] = -1;
     if (N > 2 && obserRouteLEN >= N << 1)
     {
         int midpoint[N-1];
@@ -571,10 +611,14 @@ void calc()
         struct timespec time4 = {0, 0};
         clock_gettime(CLOCK_REALTIME, &time3);
         nvviterNdivide(0, obserRouteLEN-1, &N, midpoint, H);
+        if (!ndivide_boundaries_valid(N, midpoint)) {
+            fprintf(stderr, "[Error] BS whole-range ndivide failed; input data or model contains an unreachable state transition under the beam.\n");
+            exit(1);
+        }
         clock_gettime(CLOCK_REALTIME, &time4);
         printf("Fime: %lf \n", (time4.tv_sec - time3.tv_sec) + (time4.tv_nsec - time3.tv_nsec)*1e-9);
 
-        pool.qH = pool.qT = N-2;
+        pool.qH = pool.qT = -1;
         addQ(&(pool.qH), 0, midpoint[0]);
         for(register int i = 0; i+2 < N; ++i)
             addQ(&(pool.qH), midpoint[i]+1, midpoint[i+1]);
@@ -586,6 +630,10 @@ void calc()
     
     ThreadPoolInit();
     ThreadPoolDestory();
+    if (!answer_states_valid()) {
+        fprintf(stderr, "[Error] BS segment connection failed after whole-range ndivide; input data or model contains an unreachable state transition under the beam.\n");
+        exit(1);
+    }
 }
 
 long long predict_memory() {

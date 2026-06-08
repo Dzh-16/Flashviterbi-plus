@@ -78,6 +78,7 @@ typedef struct {
 
 static volatile alignas(CACHE_LINE_SIZE) atomic_int startPosH = ATOMIC_VAR_INIT(0);
 static volatile alignas(CACHE_LINE_SIZE) atomic_int startPosT = ATOMIC_VAR_INIT(0);
+static volatile alignas(CACHE_LINE_SIZE) atomic_int active_tasks = ATOMIC_VAR_INIT(0);
 
 typedef struct
 {
@@ -339,6 +340,25 @@ static inline void printAns(VIT *vit)
     printf("memory: %d\n",vit->memory_bytes);
 }
 
+static int answer_states_valid(void)
+{
+    for (int i = 0; i < obserRouteLEN; ++i) {
+        if (vit->Ans[i] < 0 || vit->Ans[i] >= K_STATE) return 0;
+    }
+    return 1;
+}
+
+static int ndivide_boundaries_valid(int N, int *midpoint)
+{
+    int end_state = vit->Ans[obserRouteLEN - 1];
+    if (end_state < 0 || end_state >= K_STATE) return 0;
+    for (int i = 0; i + 1 < N; ++i) {
+        int state = vit->Ans[midpoint[i]];
+        if (state < 0 || state >= K_STATE) return 0;
+    }
+    return 1;
+}
+
 void nvviterNdivide(int L, int R, int *N, int *midpoint, element H[2][(*N)-1][BeamSearchWidth+1])
 {
     int T = vit->Obroute[L];
@@ -385,7 +405,7 @@ void nvviterNdivide(int L, int R, int *N, int *midpoint, element H[2][(*N)-1][Be
     for(register int j = L+1, p = -1; j <= R; ++j)
     {
         T = vit->Obroute[j];
-        
+
         while(p+2 < (*N) && j > midpoint[p+1]+1) ++p;
 
         for(register int i = 0; i+1 < (*N); ++i)
@@ -401,7 +421,7 @@ void nvviterNdivide(int L, int R, int *N, int *midpoint, element H[2][(*N)-1][Be
                 if(ktmp > score)
                     arg = k, score = ktmp;
             }
-            
+
             element *Hpre;
             for(register int k = 0; k <=p; ++k)
             {
@@ -472,6 +492,25 @@ void nvviter(int L, int R, int midpoint, element H[2][BeamSearchWidth+1])
             generate_state_heap(tmp, i, &Hpre, -1);
         }
     }
+    if (L == R)
+    {
+        if (L == 0 || vit->Ans[L] < 0 || vit->Ans[L] >= K_STATE)
+        {
+            int total = (int)H[0][0].Value;
+            if (total > 0)
+            {
+                int best = 1;
+                for (register int i = 2; i <= total; ++i)
+                {
+                    if (H[0][i].Value > H[0][best].Value) best = i;
+                }
+                if (H[0][best].State >= 0 && H[0][best].State < K_STATE)
+                    vit->Ans[L] = H[0][best].State;
+            }
+        }
+        return;
+    }
+
 
     register ElementType score, tmp, ktmp;
     register int arg, cur = 0;
@@ -536,29 +575,35 @@ void *worker(void *arg)
     while(1)
     {
         qT = atomic_fetch_add(&startPosT,1);
-        
-        if(qT > obserRouteLEN-2)
+
+        while (qT >= atomic_load(&startPosH)) {
+            if (atomic_load(&active_tasks) == 0)
+                pthread_exit(NULL);
+            sched_yield();
+        }
+        if(qT >= obserRouteLEN)
             pthread_exit(NULL);
 
         while (atomic_load(&vit->Q[qT]) == 0)
             sched_yield();
 
+        atomic_fetch_add(&active_tasks, 1);
         int iQ = atomic_load(&vit->Q[qT]);
         L = transL(iQ), R = transR(iQ);
 
         int mid = (L + R) >> 1;
         nvviter(L, R, mid, H);
 
-        if (R <= L + 1)
-            continue;
-
-        qH = atomic_fetch_add(&startPosH,1);
-        atomic_store(&vit->Q[qH], transQ(L,mid));
-        
-        if(R > mid + 1) {
+        if (R > L + 1) {
             qH = atomic_fetch_add(&startPosH,1);
-            atomic_store(&vit->Q[qH], transQ(mid+1, R));
+            atomic_store(&vit->Q[qH], transQ(L,mid));
+
+            if(R > mid + 1) {
+                qH = atomic_fetch_add(&startPosH,1);
+                atomic_store(&vit->Q[qH], transQ(mid+1, R));
+            }
         }
+        atomic_fetch_sub(&active_tasks, 1);
     }
 }
 
@@ -584,6 +629,9 @@ static inline void ThreadPoolDestory()
 void calc()
 {
     int N = MAX_THREADS;
+    for (int i = 0; i < obserRouteLEN; ++i) vit->Ans[i] = -1;
+    for (int i = 0; i < obserRouteLEN; ++i) atomic_store(&vit->Q[i], 0);
+    active_tasks = ATOMIC_VAR_INIT(0);
 
     int qH = -1;
 
@@ -596,17 +644,21 @@ void calc()
         struct timespec time4 = {0, 0};
         clock_gettime(CLOCK_REALTIME, &time3);
         nvviterNdivide(0, obserRouteLEN-1, &N, midpoint, H);
+        if (!ndivide_boundaries_valid(N, midpoint)) {
+            fprintf(stderr, "[Error] BS whole-range ndivide failed; input data or model contains an unreachable state transition under the beam.\n");
+            exit(1);
+        }
         clock_gettime(CLOCK_REALTIME, &time4);
         printf("Fime: %lf \n", (time4.tv_sec - time3.tv_sec) + (time4.tv_nsec - time3.tv_nsec)*1e-9);
 
-        qH = N-2;
-        
+        qH = -1;
+
         addQ(&qH, 0, midpoint[0]);
         for(register int i = 0; i+2 < N; ++i)
             addQ(&qH, midpoint[i]+1, midpoint[i+1]);
         addQ(&qH, midpoint[N-2]+1, obserRouteLEN-1);
 
-        startPosT = ATOMIC_VAR_INIT(N-1); startPosH = ATOMIC_VAR_INIT(qH+1);
+        startPosT = ATOMIC_VAR_INIT(0); startPosH = ATOMIC_VAR_INIT(qH+1);
     }
     else
     {
@@ -614,9 +666,13 @@ void calc()
     }
 
     startPosH = ATOMIC_VAR_INIT(qH+1);
-    
+
     ThreadPoolInit();
     ThreadPoolDestory();
+    if (!answer_states_valid()) {
+        fprintf(stderr, "[Error] BS segment connection failed after whole-range ndivide; input data or model contains an unreachable state transition under the beam.\n");
+        exit(1);
+    }
 }
 
 long long predict_memory() {
@@ -628,11 +684,11 @@ long long predict_memory() {
     vit_size += (long long)K_STATE * K_STATE * sizeof(ElementType);     // A 二维数组
     vit_size += (long long)T_STATE * K_STATE * sizeof(ElementType);     // B 二维数组
     vit_size += (long long)obserRouteLEN * sizeof(int);                 // Obroute 数组
-    
+
     // Q 数组使用了 alignas(CACHE_LINE_SIZE)，前面可能会有最多 63 字节的填充以保证 64 字节对齐
-    vit_size = (vit_size + CACHE_LINE_SIZE - 1) & ~(CACHE_LINE_SIZE - 1); 
+    vit_size = (vit_size + CACHE_LINE_SIZE - 1) & ~(CACHE_LINE_SIZE - 1);
     vit_size += (long long)obserRouteLEN * sizeof(atomic_int);          // Q 数组
-    
+
     vit_size += (long long)obserRouteLEN * sizeof(int);                 // Ans 数组
     vit_size += sizeof(int);                                            // memory_bytes 变量
     vit_size = (vit_size + 7) & ~7;                                     // 结构体末尾通常按最大标量类型(8字节)对齐
@@ -642,7 +698,7 @@ long long predict_memory() {
     long long global_size = 0;
     global_size += sizeof(VIT*);                                        // 全局 vit 指针
     global_size += (long long)MAX_THREADS * sizeof(pthread_t);          // pool 结构体中的 threads 数组
-    
+
     // startPosH 和 startPosT 均独立使用了 alignas(CACHE_LINE_SIZE)
     // 它们不仅占用 4 字节的 atomic_int，在内存布局中通常会被填充隔开，避免伪共享 (False Sharing)
     global_size = (global_size + CACHE_LINE_SIZE - 1) & ~(CACHE_LINE_SIZE - 1);
@@ -684,7 +740,7 @@ int main(int argc, char *argv[]) {
     struct timespec time2 = {0, 0};
     clock_gettime(CLOCK_REALTIME, &time1);
     calc();
-    clock_gettime(CLOCK_REALTIME, &time2); 
+    clock_gettime(CLOCK_REALTIME, &time2);
     printf("time: %lf \n", (time2.tv_sec - time1.tv_sec) + (time2.tv_nsec - time1.tv_nsec)*1e-9);
     vit->memory_bytes = predict_memory();
     printAns(vit);
@@ -693,20 +749,20 @@ int main(int argc, char *argv[]) {
 
     if (getrusage(RUSAGE_SELF, &usage) == 0) {
         // 用户态 CPU 时间
-        printf("User CPU time: %ld.%06ld seconds\n", 
+        printf("User CPU time: %ld.%06ld seconds\n",
                usage.ru_utime.tv_sec, usage.ru_utime.tv_usec);
-        
+
         // 内核态 CPU 时间
-        printf("System CPU time: %ld.%06ld seconds\n", 
+        printf("System CPU time: %ld.%06ld seconds\n",
                usage.ru_stime.tv_sec, usage.ru_stime.tv_usec);
-        
+
         // 最大常驻内存集大小 (Max Resident Set Size)
         printf("Max RSS memory: %ld KB\n", usage.ru_maxrss);
-        
+
         // 缺页中断次数
         printf("Page faults (hard): %ld\n", usage.ru_majflt);
     }
-    
+
     delete_vit(vit);
     return 0;
 }

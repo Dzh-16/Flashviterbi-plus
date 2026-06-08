@@ -75,6 +75,7 @@ typedef struct
     pthread_cond_t  cond;
     pthread_t threads[MAX_THREADS];
     int qH, qT;
+    int working;
     int shutdown;
 } ThreadPool;
 
@@ -273,6 +274,22 @@ void nvviter(int L, int R, int midpoint, ElementType T1[2][K_STATE], int T2[2][K
             T2[0][i] = state;
         }
     }
+    if (L == R)
+    {
+        if (L == 0 || vit->Ans[L] < 0 || vit->Ans[L] >= K_STATE)
+        {
+            ElementType best_score = T1[0][0];
+            int best_state = 0;
+            for (register int i = 1; i < K_STATE; ++i)
+            {
+                if (T1[0][i] > best_score)
+                    best_state = i, best_score = T1[0][i];
+            }
+            vit->Ans[L] = best_state;
+        }
+        return;
+    }
+
 
     register ElementType score, tmp, ktmp;
     register int arg, cur = 0;
@@ -334,24 +351,23 @@ void *worker(void *arg)
         }
 
         int L = vit->Q[++(pool->qT)].L, R = vit->Q[pool->qT].R;
-        if((pool->qT) == obserRouteLEN-2)
-            pool->shutdown = 1;
+        pool->working++;
 
         pthread_mutex_unlock(&pool->lock);
 
         int mid = (L + R) >> 1;
         nvviter(L, R, mid, T1, T2);
 
-        if (R <= L + 1) {
-            pthread_cond_broadcast(&(pool->cond));
-            continue;
-        }
-
         pthread_mutex_lock(&pool->lock);
 
-        vit->Q[++(pool->qH)].L = L, vit->Q[pool->qH].R = mid;
-        if(R > mid + 1)
-            vit->Q[++(pool->qH)].L = mid+1, vit->Q[pool->qH].R = R;
+        if (R > L + 1) {
+            vit->Q[++(pool->qH)].L = L, vit->Q[pool->qH].R = mid;
+            if(R > mid + 1)
+                vit->Q[++(pool->qH)].L = mid+1, vit->Q[pool->qH].R = R;
+        }
+        pool->working--;
+        if (pool->qH == pool->qT && pool->working == 0)
+            pool->shutdown = 1;
         
         pthread_mutex_unlock(&pool->lock);
         
@@ -368,6 +384,7 @@ static inline void addQ(int *qH, int L, int R)
 static inline void ThreadPoolInit()
 {
     pool.shutdown = 0;
+    pool.working = 0;
     pthread_mutex_init(&pool.lock, NULL);
     pthread_cond_init(&pool.cond, NULL);
 
@@ -390,6 +407,7 @@ static inline void ThreadPoolDestory()
 void calc()
 {
     int N = MAX_THREADS;
+    for (int i = 0; i < obserRouteLEN; ++i) vit->Ans[i] = -1;
     if (N > 2 && obserRouteLEN >= N << 1)
     {
         int midpoint[N-1];
@@ -403,7 +421,7 @@ void calc()
         clock_gettime(CLOCK_REALTIME, &time4);
         printf("Fime: %lf \n", (time4.tv_sec - time3.tv_sec) + (time4.tv_nsec - time3.tv_nsec)*1e-9);
 
-        pool.qH = pool.qT = N-2;
+        pool.qH = pool.qT = -1;
         addQ(&(pool.qH), 0, midpoint[0]);
         for(register int i = 0; i+2 < N; ++i)
             addQ(&(pool.qH), midpoint[i]+1, midpoint[i+1]);

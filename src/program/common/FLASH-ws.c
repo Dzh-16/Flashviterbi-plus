@@ -352,6 +352,18 @@ void nvviter(int L, int R, int midpoint, ElementType T1[2][K_STATE], int T2[2][K
             T2[0][i] = state;
         }
     }
+    if (L == R) {
+        if (L == 0 || vit->Ans[L] < 0 || vit->Ans[L] >= K_STATE) {
+            ElementType best_score = T1[0][0];
+            int best_state = 0;
+            for (register int i = 1; i < K_STATE; ++i) {
+                if (T1[0][i] > best_score) best_state = i, best_score = T1[0][i];
+            }
+            vit->Ans[L] = best_state;
+        }
+        return;
+    }
+
 
     register ElementType score, tmp, ktmp;
     register int arg, cur = 0;
@@ -469,6 +481,7 @@ void *worker(void *arg) {
 
 void calc() {
     int N = MAX_THREADS;
+    for (int i = 0; i < obserRouteLEN; ++i) vit->Ans[i] = -1;
     
     atomic_init(&active_threads, MAX_THREADS);
 #if ENABLE_STATS

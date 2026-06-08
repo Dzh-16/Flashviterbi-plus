@@ -84,6 +84,8 @@ const char data_suffix[] = DATA_SUFFIX_LITERAL;
 typedef double ElementType;
 typedef int Status;
 const ElementType ElementTypeNegMin = -DBL_MAX;
+#define CONNECT_OK 1
+#define CONNECT_FAILED 0
 
 // 1. 实现标准的 Chase-Lev Lock-Free Deque
 typedef struct {
@@ -112,6 +114,7 @@ VIT *vit;
 WSDeque deques[MAX_THREADS];
 WorkerContext workers[MAX_THREADS];
 alignas(CACHE_LINE_SIZE) atomic_int active_threads;
+atomic_int segment_failure_requested;
 
 #if ENABLE_STATS
 typedef struct {
@@ -424,6 +427,97 @@ static inline void printAns(VIT *vit)
     printf("memory: %d\n",vit->memory_bytes);
 }
 
+static int answer_states_valid(void)
+{
+    for (int i = 0; i < obserRouteLEN; ++i) {
+        if (vit->Ans[i] < 0 || vit->Ans[i] >= K_STATE) return 0;
+    }
+    return 1;
+}
+
+static int nvviter_ndivide_checked(int L, int R, int segment_total, int *midpoint,
+                                   element H[2][MAX_THREADS][BeamSearchWidth+1])
+{
+    int split_count = segment_total - 1;
+    if (segment_total <= 1 || segment_total > MAX_THREADS) return CONNECT_FAILED;
+
+    int T = vit->Obroute[L];
+    for (int i = 0; i < split_count; ++i) {
+        if (midpoint[i] < L || midpoint[i] >= R) return CONNECT_FAILED;
+        initial_heap_element(H[0][i]);
+    }
+
+    if (L == 0) {
+        for (int i = 0; i < K_STATE; ++i) {
+            ElementType value = vit->Pi[i] + vit->B[T][i];
+            for (int b = 0; b < split_count; ++b) {
+                element *heap = H[0][b];
+                generate_state_heap(value, i, &heap, -1);
+            }
+        }
+    } else {
+        int state = vit->Ans[L - 1];
+        if (state < 0 || state >= K_STATE) return CONNECT_FAILED;
+        for (int i = 0; i < K_STATE; ++i) {
+            ElementType value = vit->A[i][state] + vit->B[T][i];
+            for (int b = 0; b < split_count; ++b) {
+                element *heap = H[0][b];
+                generate_state_heap(value, i, &heap, -1);
+            }
+        }
+    }
+
+    int cur = 0;
+    for (int j = L + 1, p = -1; j <= R; ++j) {
+        T = vit->Obroute[j];
+        while (p + 2 < segment_total && j > midpoint[p + 1] + 1) ++p;
+        for (int b = 0; b < split_count; ++b) initial_heap_element(H[cur ^ 1][b]);
+
+        for (int i = 0; i < K_STATE; ++i) {
+            ElementType score = ElementTypeNegMin;
+            int arg = -1;
+            ElementType emission = vit->B[T][i];
+            for (int k = 0; k < BeamSearchWidth; ++k) {
+                int pre_state = H[cur][0][k + 1].State;
+                if (pre_state < 0 || pre_state >= K_STATE) continue;
+                ElementType candidate = emission + H[cur][0][k + 1].Value + vit->A[i][pre_state];
+                if (candidate > score) {
+                    arg = k;
+                    score = candidate;
+                }
+            }
+            for (int b = 0; b < split_count; ++b) {
+                int trace_state = -1;
+                if (arg >= 0) {
+                    trace_state = (b <= p) ? H[cur][b][arg + 1].T3_State : H[cur][b][arg + 1].State;
+                }
+                element *heap = H[cur ^ 1][b];
+                generate_state_heap(score, i, &heap, trace_state);
+            }
+        }
+        cur ^= 1;
+    }
+
+    ElementType score = H[cur][0][1].Value;
+    int arg = 0;
+    for (int i = 1; i < BeamSearchWidth; ++i) {
+        if (H[cur][0][i + 1].Value > score) {
+            arg = i;
+            score = H[cur][0][i + 1].Value;
+        }
+    }
+    int end_state = H[cur][0][arg + 1].State;
+    if (score == ElementTypeNegMin || end_state < 0 || end_state >= K_STATE) return CONNECT_FAILED;
+    vit->Ans[R] = end_state;
+
+    for (int b = 0; b < split_count; ++b) {
+        int state = H[cur][b][arg + 1].T3_State;
+        if (state < 0 || state >= K_STATE) return CONNECT_FAILED;
+        vit->Ans[midpoint[b]] = state;
+    }
+    return CONNECT_OK;
+}
+
 void nvviter(int L, int R, int midpoint, element H[2][BeamSearchWidth+1])
 {
     int T = vit->Obroute[L];
@@ -451,6 +545,25 @@ void nvviter(int L, int R, int midpoint, element H[2][BeamSearchWidth+1])
             generate_state_heap(tmp, i, &Hpre, -1);
         }
     }
+    if (L == R)
+    {
+        if (L == 0 || vit->Ans[L] < 0 || vit->Ans[L] >= K_STATE)
+        {
+            int total = (int)H[0][0].Value;
+            if (total > 0)
+            {
+                int best = 1;
+                for (register int i = 2; i <= total; ++i)
+                {
+                    if (H[0][i].Value > H[0][best].Value) best = i;
+                }
+                if (H[0][best].State >= 0 && H[0][best].State < K_STATE)
+                    vit->Ans[L] = H[0][best].State;
+            }
+        }
+        return;
+    }
+
 
     register ElementType score, tmp, ktmp;
     register int arg, cur = 0;
@@ -466,12 +579,15 @@ void nvviter(int L, int R, int midpoint, element H[2][BeamSearchWidth+1])
             for(register int k = 0; k < BeamSearchWidth; ++k)
             {
                 int preState = H[cur][k+1].State;
+                if (preState < 0 || preState >= K_STATE) continue;
                 ktmp = tmp + H[cur][k+1].Value + (vit->A[i][preState]);
                 if(ktmp > score)
                     arg = k, score = ktmp;
             }
+            int trace_state = -1;
+            if (arg >= 0) trace_state = (j > midpoint+1 ? H[cur][arg+1].T3_State : H[cur][arg+1].State);
             element *Hcur = H[cur^1];
-            generate_state_heap(score, i, &Hcur,  (j > midpoint+1 ? H[cur][arg+1].T3_State : H[cur][arg+1].State));
+            generate_state_heap(score, i, &Hcur, trace_state);
         }
 
         cur ^= 1;
@@ -486,8 +602,16 @@ void nvviter(int L, int R, int midpoint, element H[2][BeamSearchWidth+1])
                 arg = i, score = H[cur][i+1].Value;
         }
 
-        vit->Ans[R] = H[cur][arg+1].State;
-        vit->Ans[midpoint] = H[cur][arg+1].T3_State;
+        int end_state = H[cur][arg+1].State;
+        int mid_state = H[cur][arg+1].T3_State;
+        if (score == ElementTypeNegMin || end_state < 0 || end_state >= K_STATE ||
+            mid_state < 0 || mid_state >= K_STATE) {
+            vit->Ans[R] = -1;
+            vit->Ans[midpoint] = -1;
+        } else {
+            vit->Ans[R] = end_state;
+            vit->Ans[midpoint] = mid_state;
+        }
     }
     else
     {
@@ -497,12 +621,30 @@ void nvviter(int L, int R, int midpoint, element H[2][BeamSearchWidth+1])
     }
 }
 
+
+static int nvviter_checked(int L, int R, int midpoint, element H[2][BeamSearchWidth+1]) {
+    if (L > 0) {
+        int left_state = vit->Ans[L - 1];
+        if (left_state < 0 || left_state >= K_STATE) return CONNECT_FAILED;
+    }
+    if (!(L == 0 && R == obserRouteLEN - 1)) {
+        int right_state = vit->Ans[R];
+        if (right_state < 0 || right_state >= K_STATE) return CONNECT_FAILED;
+    }
+
+    nvviter(L, R, midpoint, H);
+    int mid_state = vit->Ans[midpoint];
+    if (mid_state >= 0 && mid_state < K_STATE) return CONNECT_OK;
+
+    return CONNECT_FAILED;
+}
 // 2. 滑动窗口边界探测线程 (利用代码一原生的 Beam Search / Min-heap 特性)
 typedef struct {
     int target_idx;
     int counted;
     int converged;
     int fallback;
+    int failed;
     int lookahead_used;
     int answer_state;
 } SW_Task;
@@ -510,6 +652,7 @@ typedef struct {
 void* sw_worker(void* arg) {
     SW_Task* task = (SW_Task*)arg;
     int target = task->target_idx;
+    task->failed = 0;
 #if ENABLE_STATS
     task->counted = target < obserRouteLEN - 1;
     task->converged = 0;
@@ -521,9 +664,6 @@ void* sw_worker(void* arg) {
     int L = target - SW_WARM_UP;
     if (L < 0) L = 0;
     
-    int R = target + SW_LOOK_AHEAD;
-    if (R >= obserRouteLEN) R = obserRouteLEN - 1;
-
     element H[2][BeamSearchWidth+1];
     int T_obs = vit->Obroute[L];
     int cur = 0;
@@ -559,23 +699,54 @@ void* sw_worker(void* arg) {
             
             for (register int k = 0; k < BeamSearchWidth; ++k) {
                 int preState = H[cur][k+1].State;
+                if (preState < 0 || preState >= K_STATE) continue;
                 ktmp = tmp + H[cur][k+1].Value + (vit->A[i][preState]);
                 if (ktmp > score) {
                     arg_max = k;
                     score = ktmp;
                 }
             }
-            
+
+            int pass_T3_State = -1;
+            if (arg_max >= 0) {
+                pass_T3_State = (current_idx > target + 1) ? H[cur][arg_max+1].T3_State : H[cur][arg_max+1].State;
+            }
             element *Hcur = H[cur^1];
-            // 与 nvviter 原有逻辑保持一致：继承或者赋予新的 T3_State
-            int pass_T3_State = (current_idx > target + 1) ? H[cur][arg_max+1].T3_State : H[cur][arg_max+1].State;
             generate_state_heap(score, i, &Hcur, pass_T3_State);
         }
 
         cur ^= 1;
 
+        // 序列末端没有未来窗口；直接使用完整 Beam 路径的最终 State。
+        if (target == obserRouteLEN - 1 && current_idx >= target) {
+            score = H[cur][1].Value;
+            arg_max = 0;
+            for (int i = 1; i < BeamSearchWidth; ++i) {
+                if (H[cur][i + 1].Value > score) {
+                    arg_max = i;
+                    score = H[cur][i + 1].Value;
+                }
+            }
+            int best_state = H[cur][arg_max + 1].State;
+            if (score != ElementTypeNegMin && best_state >= 0 && best_state < K_STATE) {
+                vit->Ans[target] = best_state;
+#if ENABLE_STATS
+                task->converged = 1;
+                task->lookahead_used = 0;
+                task->answer_state = best_state;
+#endif
+                return NULL;
+            }
+            task->failed = 1;
+#if ENABLE_STATS
+            task->lookahead_used = 0;
+            task->answer_state = -1;
+#endif
+            return NULL;
+        }
+
         // 越过 Look-ahead 最小距离后，检查 Beam 内部元素是否收敛于同一 Target
-        if (current_idx >= target + SW_LOOK_AHEAD) {
+        if (current_idx > target) {
             int converged = 1;
             int total_elements = H[cur][0].Value;
             if (total_elements > 0) {
@@ -588,7 +759,7 @@ void* sw_worker(void* arg) {
                 }
                 
                 // 完全收敛则提前斩断，写入全局结果并退出
-                if (converged && first_traceback != -1) {
+                if (converged && first_traceback >= 0 && first_traceback < K_STATE) {
                     vit->Ans[target] = first_traceback;
 #if ENABLE_STATS
                     if (task->counted) {
@@ -604,30 +775,13 @@ void* sw_worker(void* arg) {
         current_idx++;
     }
 
-    // 极其罕见的不收敛情况 (走到尽头)：采用回退机制 (与 Code1 nvviter 机制一致)
-    score = H[cur][1].Value; 
-    arg_max = 0;
-    for (register int i = 1; i < BeamSearchWidth; ++i) {
-        if (H[cur][i+1].Value > score) {
-            arg_max = i; 
-            score = H[cur][i+1].Value;
-        }
-    }
-
-    if (current_idx - 1 == obserRouteLEN - 1) {
-        vit->Ans[obserRouteLEN - 1] = H[cur][arg_max+1].State;
-    }
-    if (target < obserRouteLEN - 1) {
-        vit->Ans[target] = H[cur][arg_max+1].T3_State;
-    }
+    // 不收敛时不再从最佳局部 Beam 路径猜测 boundary。
+    // 主线程会使用整段 checked ndivide 统一重算全部 boundary。
+    task->failed = 1;
 #if ENABLE_STATS
-    if (task->counted) {
-        task->fallback = 1;
-        task->lookahead_used = (current_idx - 1) - target;
-        task->answer_state = vit->Ans[target];
-    }
+    task->lookahead_used = (current_idx - 1) - target;
+    task->answer_state = -1;
 #endif
-    
     return NULL;
 }
 
@@ -642,6 +796,7 @@ void *worker(void *arg) {
 #endif
 
     while (1) {
+        if (atomic_load_explicit(&segment_failure_requested, memory_order_acquire)) return NULL;
         // 先尝试从自己的本地队列底部弹出任务 (无锁，速度极快)
         int task = pop_bottom(&deques[my_id]);
         
@@ -674,13 +829,17 @@ void *worker(void *arg) {
 #if ENABLE_STATS
             clock_gettime(CLOCK_REALTIME, &active_start);
 #endif
-            nvviter(L, R, mid, H);
+            int status = nvviter_checked(L, R, mid, H);
 #if ENABLE_STATS
             clock_gettime(CLOCK_REALTIME, &active_end);
             scheduler_stats[my_id].tasks_done++;
             scheduler_stats[my_id].active_time += elapsed_seconds(active_start, active_end);
 #endif
-
+            if (status != CONNECT_OK) {
+                atomic_store_explicit(&segment_failure_requested, 1, memory_order_release);
+                return NULL;
+            }
+            if (atomic_load_explicit(&segment_failure_requested, memory_order_acquire)) return NULL;
             if (R <= L + 1) continue;
 
             // 拆分出的新任务放到自己的本地队列
@@ -716,9 +875,39 @@ void *worker(void *arg) {
     return NULL;
 }
 
+
+static void reset_segment_runtime(void) {
+    atomic_store_explicit(&active_threads, MAX_THREADS, memory_order_relaxed);
+    atomic_store_explicit(&segment_failure_requested, 0, memory_order_relaxed);
+    for (int i = 0; i < MAX_THREADS; ++i) {
+        atomic_store_explicit(&deques[i].top, 0, memory_order_relaxed);
+        atomic_store_explicit(&deques[i].bottom, 0, memory_order_relaxed);
+    }
+}
+
+static void enqueue_segment_roots(int N, int *midpoint, int has_boundaries) {
+    if (!has_boundaries) {
+        push_bottom(&deques[0], transQ(0, obserRouteLEN - 1));
+        return;
+    }
+    push_bottom(&deques[0], transQ(0, midpoint[0]));
+    for (int i = 0; i + 2 < N; ++i) {
+        push_bottom(&deques[i + 1], transQ(midpoint[i] + 1, midpoint[i + 1]));
+    }
+    push_bottom(&deques[N - 1], transQ(midpoint[N - 2] + 1, obserRouteLEN - 1));
+}
+
+static void run_segment_workers(void) {
+    for (int i = 0; i < MAX_THREADS; ++i) pthread_create(&workers[i].thread, NULL, worker, &workers[i]);
+    for (int i = 0; i < MAX_THREADS; ++i) pthread_join(workers[i].thread, NULL);
+}
+
 void calc() {
     int N = MAX_THREADS;
-    
+    int midpoint[MAX_THREADS];
+    int has_segment_boundaries = 0;
+    for (int i = 0; i < obserRouteLEN; ++i) vit->Ans[i] = -1;
+
     atomic_init(&active_threads, MAX_THREADS);
 #if ENABLE_STATS
     reset_scheduler_stats();
@@ -730,7 +919,7 @@ void calc() {
     }
 
     if (N > 2 && obserRouteLEN >= N << 1) {
-        int midpoint[N];
+        has_segment_boundaries = 1;
         struct timespec time3 = {0, 0}, time4 = {0, 0};
         clock_gettime(CLOCK_REALTIME, &time3);
         
@@ -743,10 +932,7 @@ void calc() {
             midpoint[i] = midpoint[i-1] + gap_length;
             if(gap_extra) { --gap_extra; ++midpoint[i]; }
         }
-        if(midpoint[N-2] + SW_LOOK_AHEAD < obserRouteLEN - 1)
-            midpoint[N-1] = obserRouteLEN - 1;
-        else
-            N--;
+        midpoint[N - 1] = obserRouteLEN - 1;
 
         // 2. 并行派发 N 个线程进行滑动窗口计算，破译锚点
         pthread_t sw_threads[N];
@@ -759,6 +945,26 @@ void calc() {
         // 主线程等待所有滑动窗口线程完成边界破译
         for(int i = 0; i < N; ++i) {
             pthread_join(sw_threads[i], NULL);
+        }
+
+        int boundary_redivide = 0;
+        for (int i = 0; i < N; ++i) {
+            if (sw_tasks[i].failed) {
+                boundary_redivide = 1;
+                break;
+            }
+        }
+        if (boundary_redivide) {
+            element H[2][MAX_THREADS][BeamSearchWidth+1];
+            if (nvviter_ndivide_checked(0, obserRouteLEN - 1, N, midpoint, H) != CONNECT_OK) {
+                fprintf(stderr, "[Error] BS re-divide recovery failed; input data or model contains an unreachable state transition under the beam.\n");
+                exit(1);
+            }
+#if ENABLE_STATS
+            for (int i = 0; i < N; ++i) {
+                sw_tasks[i].answer_state = vit->Ans[midpoint[i]];
+            }
+#endif
         }
 
         clock_gettime(CLOCK_REALTIME, &time4);
@@ -780,6 +986,7 @@ void calc() {
         printf("boundary_total: %d\n", boundary_total);
         printf("boundary_converged: %d\n", boundary_converged);
         printf("boundary_fallback: %d\n", boundary_fallback);
+        printf("repair_tasks: %d\n", boundary_redivide);
         printf("avg_lookahead_used: %lf\n", avg_lookahead_used);
         printf("max_lookahead_used: %d\n", max_lookahead_used);
         printf("boundary_targets: [");
@@ -790,26 +997,38 @@ void calc() {
         puts("]");
 #endif
 
-        // 3. 将计算好边界的确切分段塞进对应线程的私有队列里，触发 Work-Stealing
-        push_bottom(&deques[0], transQ(0, midpoint[0]));
-        for(register int i = 0; i + 2 < N; ++i) {
-            push_bottom(&deques[i + 1], transQ(midpoint[i] + 1, midpoint[i + 1]));
-        }
-        push_bottom(&deques[N - 1], transQ(midpoint[N - 2] + 1, obserRouteLEN - 1));
-    } else {
-        push_bottom(&deques[0], transQ(0, obserRouteLEN - 1));
     }
+
+    reset_segment_runtime();
+    enqueue_segment_roots(N, midpoint, has_segment_boundaries);
 
     // 启动多线程
 #if ENABLE_STATS
     struct timespec task_time_start, task_time_end;
     clock_gettime(CLOCK_REALTIME, &task_time_start);
 #endif
-    for (int i = 0; i < MAX_THREADS; i++) {
-        pthread_create(&workers[i].thread, NULL, worker, &workers[i]);
+    run_segment_workers();
+    if (atomic_load_explicit(&segment_failure_requested, memory_order_acquire)) {
+        if (!has_segment_boundaries) {
+            fprintf(stderr, "[Error] BS whole-range segment connection failed under the beam.\n");
+            exit(1);
+        }
+        element repair_H[2][MAX_THREADS][BeamSearchWidth + 1];
+        if (nvviter_ndivide_checked(0, obserRouteLEN - 1, N, midpoint, repair_H) != CONNECT_OK) {
+            fprintf(stderr, "[Error] BS segment recovery re-divide failed under the beam.\n");
+            exit(1);
+        }
+        reset_segment_runtime();
+        enqueue_segment_roots(N, midpoint, 1);
+        run_segment_workers();
+        if (atomic_load_explicit(&segment_failure_requested, memory_order_acquire)) {
+            fprintf(stderr, "[Error] BS segment connection failed after re-divide.\n");
+            exit(1);
+        }
     }
-    for (int i = 0; i < MAX_THREADS; i++) {
-        pthread_join(workers[i].thread, NULL);
+    if (!answer_states_valid()) {
+        fprintf(stderr, "[Error] BS segment connection failed after boundary resolution; input data or model contains an unreachable state transition under the beam.\n");
+        exit(1);
     }
 #if ENABLE_STATS
     clock_gettime(CLOCK_REALTIME, &task_time_end);

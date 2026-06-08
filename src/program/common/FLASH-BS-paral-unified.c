@@ -606,6 +606,25 @@ void nvviter(int L, int R, int midpoint, element H[2][BeamSearchWidth+1])
             generate_state_heap(tmp, i, H[0], -1);
         }
     }
+    if (L == R)
+    {
+        if (L == 0 || vit->Ans[L] < 0 || vit->Ans[L] >= K_STATE)
+        {
+            int total = (int)H[0][0].Value;
+            if (total > 0)
+            {
+                int best = 1;
+                for (register int i = 2; i <= total; ++i)
+                {
+                    if (H[0][i].Value > H[0][best].Value) best = i;
+                }
+                if (H[0][best].State >= 0 && H[0][best].State < K_STATE)
+                    vit->Ans[L] = H[0][best].State;
+            }
+        }
+        return;
+    }
+
 
     register ElementType score, tmp, ktmp;
     register int arg, cur = 0;
@@ -724,8 +743,14 @@ static int nvviter_ndivide_checked(int L, int R, int segment_total, int *midpoin
                     score = ktmp;
                 }
             }
-            if (arg < 0) continue;
-                        for (int k = 0; k <= p && k < split_count; ++k) {
+            if (arg < 0) {
+                for (int k = 0; k < split_count; ++k) {
+                    element *Hpre = H[cur ^ 1][k];
+                    generate_state_heap_compat(score, i, &Hpre, -1);
+                }
+                continue;
+            }
+            for (int k = 0; k <= p && k < split_count; ++k) {
                 element *Hpre = H[cur ^ 1][k];
                 generate_state_heap_compat(score, i, &Hpre, H[cur][k][arg + 1].T3_State);
             }
@@ -981,9 +1006,6 @@ static void run_boundary_task(UnifiedTask *task) {
 
     int L = target - SW_WARM_UP;
     if (L < 0) L = 0;
-    int R = target + SW_LOOK_AHEAD;
-    if (R >= obserRouteLEN) R = obserRouteLEN - 1;
-
     element H[2][BeamSearchWidth+1];
     int T_obs = vit->Obroute[L];
     int cur = 0;
@@ -1006,7 +1028,7 @@ static void run_boundary_task(UnifiedTask *task) {
     int arg_max;
     int current_idx = L + 1;
 
-    while (current_idx <= R) {
+    while (current_idx < obserRouteLEN) {
         T_obs = vit->Obroute[current_idx];
         initial_heap_element(H[cur ^ 1]);
         for (int i = 0; i < K_STATE; ++i) {
@@ -1022,8 +1044,10 @@ static void run_boundary_task(UnifiedTask *task) {
                     score = ktmp;
                 }
             }
-            if (arg_max < 0) continue;
-            int pass_state = (current_idx > target + 1) ? H[cur][arg_max + 1].T3_State : H[cur][arg_max + 1].State;
+            int pass_state = -1;
+            if (arg_max >= 0) {
+                pass_state = (current_idx > target + 1) ? H[cur][arg_max + 1].T3_State : H[cur][arg_max + 1].State;
+            }
             generate_state_heap(score, i, H[cur ^ 1], pass_state);
         }
         cur ^= 1;
@@ -1038,7 +1062,7 @@ static void run_boundary_task(UnifiedTask *task) {
                 }
             }
             int best_state = H[cur][arg_max + 1].State;
-            if (best_state >= 0 && best_state < K_STATE) {
+            if (score != ElementTypeNegMin && best_state >= 0 && best_state < K_STATE) {
                 vit->Ans[target] = best_state;
                 publish_boundary_result(boundary_idx, best_state, 1, 0, current_idx - target);
                 return;
@@ -1067,6 +1091,7 @@ static void run_boundary_task(UnifiedTask *task) {
         current_idx++;
     }
 
+    boundaries[boundary_idx].lookahead_used = (current_idx - 1) - target;
     publish_boundary_failure(boundary_idx);
 }
 
@@ -1230,9 +1255,6 @@ static int sequential_redivide_boundaries(void) {
         int state = vit->Ans[boundaries[i].target_idx];
         if (state < 0 || state >= K_STATE) return CONNECT_FAILED;
         boundaries[i].state = state;
-        boundaries[i].converged = 1;
-        boundaries[i].fallback = 1;
-        boundaries[i].lookahead_used = 0;
         atomic_store_explicit(&boundaries[i].status, BOUNDARY_READY, memory_order_release);
     }
     return CONNECT_OK;
@@ -1280,12 +1302,7 @@ void calc() {
             midpoint[i] = midpoint[i - 1] + gap_length;
             if (gap_extra) { --gap_extra; ++midpoint[i]; }
         }
-        if (midpoint[N - 2] + SW_LOOK_AHEAD < obserRouteLEN - 1) {
-            midpoint[N - 1] = obserRouteLEN - 1;
-        } else {
-            N--;
-            midpoint[N - 1] = obserRouteLEN - 1;
-        }
+        midpoint[N - 1] = obserRouteLEN - 1;
 
         has_unified_boundaries = 1;
         init_boundaries_and_segments(midpoint, N);

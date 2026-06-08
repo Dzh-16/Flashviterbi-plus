@@ -1,5 +1,6 @@
 import numpy as np
-import argparse, os
+import argparse
+from pathlib import Path
 import sys
 from collections import deque
 
@@ -126,10 +127,9 @@ def main():
 
     args = parser.parse_args()
     
-    # 路径设置
-    output_dir = './FLASH/src/input/simu'
-    if not os.path.exists(output_dir):
-        os.makedirs(output_dir, exist_ok=True)
+    # 路径设置：始终写入当前项目的 src/input/simu，不依赖调用者工作目录。
+    output_dir = Path(__file__).resolve().parents[1] / 'input' / 'simu'
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"Generating Data K:{args.n_states} T:{args.time_steps} S:{args.seed}")
     
@@ -145,10 +145,10 @@ def main():
     # 保存
     suffix = f"K{args.n_states}_T{args.time_steps}_pA{args.probA:.3f}_pB{args.probB:.3f}_s{args.seed}_{args.type}"
     fmt = '%.16f'
-    np.savetxt(os.path.join(output_dir, f'A_{suffix}.txt'), A, fmt=fmt)
-    np.savetxt(os.path.join(output_dir, f'B_{suffix}.txt'), B, fmt=fmt)
-    np.savetxt(os.path.join(output_dir, f'Pi_{suffix}.txt'), pi, fmt=fmt, newline=' ')
-    np.savetxt(os.path.join(output_dir, f'ob_{suffix}.txt'), y, fmt='%d', newline=' ')
+    np.savetxt(output_dir / f'A_{suffix}.txt', A, fmt=fmt)
+    np.savetxt(output_dir / f'B_{suffix}.txt', B, fmt=fmt)
+    np.savetxt(output_dir / f'Pi_{suffix}.txt', pi, fmt=fmt, newline=' ')
+    np.savetxt(output_dir / f'ob_{suffix}.txt', y, fmt='%d', newline=' ')
     
     print(f"Saved to {output_dir}")
 

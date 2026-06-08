@@ -445,6 +445,19 @@ int nvviter_checked(int L, int R, int midpoint, ElementType T1[2][K_STATE], int 
             T2[0][i] = state;
         }
     }
+    if (L == R) {
+        if (vit->Ans[L] >= 0 && vit->Ans[L] < K_STATE) return CONNECT_OK;
+
+        ElementType best_score = T1[0][0];
+        int best_state = 0;
+        for (register int i = 1; i < K_STATE; ++i) {
+            if (T1[0][i] > best_score) best_state = i, best_score = T1[0][i];
+        }
+        if (best_score == ElementTypeNegMin || best_state < 0 || best_state >= K_STATE) return CONNECT_FAILED;
+        vit->Ans[L] = best_state;
+        return CONNECT_OK;
+    }
+
 
     register ElementType score, tmp, ktmp;
     register int arg, cur = 0;
@@ -888,9 +901,6 @@ void run_boundary_task(UnifiedTask *task) {
 
     int L = target - SW_WARM_UP;
     if (L < 0) L = 0;
-    int R = target + SW_LOOK_AHEAD;
-    if (R >= obserRouteLEN) R = obserRouteLEN - 1;
-
     ElementType T1[2][K_STATE];
     int T2[2][K_STATE];
 
@@ -904,7 +914,7 @@ void run_boundary_task(UnifiedTask *task) {
     int cur = 0;
     int current_idx = L + 1;
 
-    while (current_idx <= R) {
+    while (current_idx < obserRouteLEN) {
         T_obs = vit->Obroute[current_idx];
         for (int i = 0; i < K_STATE; ++i) {
             ElementType score = ElementTypeNegMin;
@@ -935,8 +945,13 @@ void run_boundary_task(UnifiedTask *task) {
                     best_state = i;
                 }
             }
-            vit->Ans[target] = best_state;
-            publish_boundary_result(boundary_idx, best_state, 1, 0, current_idx - target);
+            if (max_score != ElementTypeNegMin && best_state >= 0 && best_state < K_STATE) {
+                vit->Ans[target] = best_state;
+                publish_boundary_result(boundary_idx, best_state, 1, 0, current_idx - target);
+                return;
+            }
+            boundaries[boundary_idx].lookahead_used = current_idx - target;
+            publish_boundary_failure(boundary_idx);
             return;
         }
 
@@ -958,23 +973,7 @@ void run_boundary_task(UnifiedTask *task) {
         current_idx++;
     }
 
-    if (target < obserRouteLEN - 1 && current_idx > target) {
-        ElementType max_score = T1[cur][0];
-        int best_state = 0;
-        for (int i = 1; i < K_STATE; ++i) {
-            if (T1[cur][i] > max_score) {
-                max_score = T1[cur][i];
-                best_state = i;
-            }
-        }
-        int fallback_state = T2[cur][best_state];
-        if (fallback_state >= 0 && fallback_state < K_STATE) {
-            vit->Ans[target] = fallback_state;
-            publish_boundary_result(boundary_idx, fallback_state, 0, counted, (current_idx - 1) - target);
-            return;
-        }
-    }
-
+    boundaries[boundary_idx].lookahead_used = (current_idx - 1) - target;
     publish_boundary_failure(boundary_idx);
 }
 
@@ -1099,9 +1098,6 @@ static int sequential_redivide_boundaries(void) {
         int state = vit->Ans[boundaries[i].target_idx];
         if (state < 0 || state >= K_STATE) return CONNECT_FAILED;
         boundaries[i].state = state;
-        boundaries[i].converged = 1;
-        boundaries[i].fallback = 1;
-        boundaries[i].lookahead_used = 0;
         atomic_store_explicit(&boundaries[i].status, BOUNDARY_READY, memory_order_release);
     }
     return CONNECT_OK;
@@ -1151,12 +1147,7 @@ void calc() {
             midpoint[i] = midpoint[i - 1] + gap_length;
             if (gap_extra) { --gap_extra; ++midpoint[i]; }
         }
-        if (midpoint[N - 2] + SW_LOOK_AHEAD < obserRouteLEN - 1) {
-            midpoint[N - 1] = obserRouteLEN - 1;
-        } else {
-            N--;
-            midpoint[N - 1] = obserRouteLEN - 1;
-        }
+        midpoint[N - 1] = obserRouteLEN - 1;
 
         has_unified_boundaries = 1;
         init_boundaries_and_segments(midpoint, N);

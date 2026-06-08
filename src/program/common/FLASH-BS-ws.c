@@ -415,6 +415,25 @@ static inline void printAns(VIT *vit)
     printf("memory: %d\n",vit->memory_bytes);
 }
 
+static int answer_states_valid(void)
+{
+    for (int i = 0; i < obserRouteLEN; ++i) {
+        if (vit->Ans[i] < 0 || vit->Ans[i] >= K_STATE) return 0;
+    }
+    return 1;
+}
+
+static int ndivide_boundaries_valid(int N, int *midpoint)
+{
+    int end_state = vit->Ans[obserRouteLEN - 1];
+    if (end_state < 0 || end_state >= K_STATE) return 0;
+    for (int i = 0; i + 1 < N; ++i) {
+        int state = vit->Ans[midpoint[i]];
+        if (state < 0 || state >= K_STATE) return 0;
+    }
+    return 1;
+}
+
 void nvviterNdivide(int L, int R, int *N, int *midpoint, element H[2][(*N)-1][BeamSearchWidth+1])
 {
     int T = vit->Obroute[L];
@@ -547,6 +566,25 @@ void nvviter(int L, int R, int midpoint, element H[2][BeamSearchWidth+1])
             generate_state_heap(tmp, i, &Hpre, -1);
         }
     }
+    if (L == R)
+    {
+        if (L == 0 || vit->Ans[L] < 0 || vit->Ans[L] >= K_STATE)
+        {
+            int total = (int)H[0][0].Value;
+            if (total > 0)
+            {
+                int best = 1;
+                for (register int i = 2; i <= total; ++i)
+                {
+                    if (H[0][i].Value > H[0][best].Value) best = i;
+                }
+                if (H[0][best].State >= 0 && H[0][best].State < K_STATE)
+                    vit->Ans[L] = H[0][best].State;
+            }
+        }
+        return;
+    }
+
 
     register ElementType score, tmp, ktmp;
     register int arg, cur = 0;
@@ -680,6 +718,7 @@ void *worker(void *arg) {
 
 void calc() {
     int N = MAX_THREADS;
+    for (int i = 0; i < obserRouteLEN; ++i) vit->Ans[i] = -1;
     
     atomic_init(&active_threads, MAX_THREADS);
 #if ENABLE_STATS
@@ -698,6 +737,10 @@ void calc() {
         struct timespec time3 = {0, 0}, time4 = {0, 0};
         clock_gettime(CLOCK_REALTIME, &time3);
         nvviterNdivide(0, obserRouteLEN-1, &N, midpoint, H);
+        if (!ndivide_boundaries_valid(N, midpoint)) {
+            fprintf(stderr, "[Error] BS whole-range ndivide failed; input data or model contains an unreachable state transition under the beam.\n");
+            exit(1);
+        }
         clock_gettime(CLOCK_REALTIME, &time4);
         printf("Fime: %lf \n", (time4.tv_sec - time3.tv_sec) + (time4.tv_nsec - time3.tv_nsec)*1e-9);
 
@@ -721,6 +764,10 @@ void calc() {
     }
     for (int i = 0; i < MAX_THREADS; i++) {
         pthread_join(workers[i].thread, NULL);
+    }
+    if (!answer_states_valid()) {
+        fprintf(stderr, "[Error] BS segment connection failed after boundary resolution; input data or model contains an unreachable state transition under the beam.\n");
+        exit(1);
     }
 #if ENABLE_STATS
     clock_gettime(CLOCK_REALTIME, &task_time_end);

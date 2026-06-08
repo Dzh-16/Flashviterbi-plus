@@ -138,7 +138,11 @@ void viterbi(VIT *vit) {
             ElementType best = ElementTypeNegMin;
             int arg = -1;
             for (int k = 0; k < K_STATE; ++k) {
-                ElementType score = T1[k][j - 1] + log(vit->A[k][i]) + log(vit->B[i][T]);
+                if (T1[k][j - 1] == ElementTypeNegMin) continue;
+                ElementType trans = log(vit->A[k][i]);
+                ElementType emit = log(vit->B[i][T]);
+                if (!isfinite(trans) || !isfinite(emit)) continue;
+                ElementType score = T1[k][j - 1] + trans + emit;
                 if (score > best) best = score, arg = k;
             }
             T1[i][j] = best;
@@ -151,8 +155,19 @@ void viterbi(VIT *vit) {
     for (int i = 1; i < K_STATE; ++i) {
         if (T1[i][obserRouteLEN - 1] > best) best = T1[i][obserRouteLEN - 1], arg = i;
     }
+    if (best == ElementTypeNegMin || arg < 0 || arg >= K_STATE) {
+        fprintf(stderr, "[Error] vanilla Viterbi found no reachable final state.\n");
+        exit(1);
+    }
     vit->Ans[obserRouteLEN - 1] = arg;
-    for (int i = obserRouteLEN - 1; i; --i) vit->Ans[i - 1] = T2[vit->Ans[i]][i];
+    for (int i = obserRouteLEN - 1; i; --i) {
+        int cur = vit->Ans[i];
+        if (cur < 0 || cur >= K_STATE || T2[cur][i] < 0 || T2[cur][i] >= K_STATE) {
+            fprintf(stderr, "[Error] vanilla Viterbi traceback reached an invalid predecessor at t=%d.\n", i);
+            exit(1);
+        }
+        vit->Ans[i - 1] = T2[cur][i];
+    }
     vit->memory_bytes = sizeof(T1) + sizeof(T2);
 }
 

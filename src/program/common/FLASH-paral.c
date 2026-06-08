@@ -73,6 +73,8 @@ const char data_suffix[] = DATA_SUFFIX_LITERAL;
 #define CACHE_LINE_SIZE 64
 #define WS_Q_SIZE 1024
 #define WS_Q_MASK (WS_Q_SIZE - 1)
+#define CONNECT_OK 1
+#define CONNECT_FAILED 0
 
 typedef double ElementType;
 const ElementType ElementTypeNegMin = -DBL_MAX;
@@ -105,12 +107,14 @@ typedef struct {
     int fallback;
     int lookahead_used;
     int answer_state;
+    int failed;
 } SW_Task;
 
 VIT *vit;
 WSDeque deques[MAX_THREADS];
 WorkerContext workers[MAX_THREADS];
 alignas(CACHE_LINE_SIZE) atomic_int active_threads;
+atomic_int segment_failure_requested;
 
 #if ENABLE_STATS
 typedef struct {
@@ -293,6 +297,85 @@ static inline void printAns(VIT *vit) {
     printf("memory: %d\n", vit->memory_bytes);
 }
 
+static int nvviter_ndivide_checked(int L, int R, int N, int *midpoint,
+                                   ElementType T1[2][K_STATE],
+                                   int trace[2][MAX_THREADS][K_STATE]) {
+    if (N <= 0 || N > MAX_THREADS) return CONNECT_FAILED;
+    for (int i = 0; i < N; ++i) {
+        if (midpoint[i] < L || midpoint[i] > R) return CONNECT_FAILED;
+    }
+
+    int T = vit->Obroute[L];
+    if (L == 0) {
+        for (int i = 0; i < K_STATE; ++i) T1[0][i] = vit->Pi[i] + vit->B[T][i];
+    } else {
+        int state = vit->Ans[L - 1];
+        if (state < 0 || state >= K_STATE) return CONNECT_FAILED;
+        for (int i = 0; i < K_STATE; ++i) T1[0][i] = vit->A[i][state] + vit->B[T][i];
+    }
+
+    for (int b = 0; b < N; ++b) {
+        for (int i = 0; i < K_STATE; ++i) trace[0][b][i] = -1;
+    }
+    for (int b = 0; b < N && midpoint[b] == L; ++b) {
+        for (int i = 0; i < K_STATE; ++i) trace[0][b][i] = i;
+    }
+
+    int cur = 0;
+    for (int j = L + 1; j <= R; ++j) {
+        T = vit->Obroute[j];
+        for (int i = 0; i < K_STATE; ++i) {
+            ElementType score = ElementTypeNegMin;
+            int arg = -1;
+            ElementType tmp = vit->B[T][i];
+            for (int k = 0; k < K_STATE; ++k) {
+                ElementType ktmp = tmp + T1[cur][k] + vit->A[i][k];
+                if (ktmp > score) {
+                    arg = k;
+                    score = ktmp;
+                }
+            }
+            T1[cur ^ 1][i] = score;
+            for (int b = 0; b < N; ++b) {
+                if (j < midpoint[b]) {
+                    trace[cur ^ 1][b][i] = -1;
+                } else if (j == midpoint[b]) {
+                    trace[cur ^ 1][b][i] = i;
+                } else {
+                    trace[cur ^ 1][b][i] = (arg >= 0) ? trace[cur][b][arg] : -1;
+                }
+            }
+        }
+        cur ^= 1;
+    }
+
+    ElementType score = T1[cur][0];
+    int arg = 0;
+    for (int i = 1; i < K_STATE; ++i) {
+        if (T1[cur][i] > score) {
+            arg = i;
+            score = T1[cur][i];
+        }
+    }
+    if (arg < 0 || arg >= K_STATE || score == ElementTypeNegMin) return CONNECT_FAILED;
+
+    if (R == obserRouteLEN - 1) vit->Ans[R] = arg;
+    for (int b = 0; b < N; ++b) {
+        int state = (midpoint[b] == R) ? arg : trace[cur][b][arg];
+        if (state < 0 || state >= K_STATE) return CONNECT_FAILED;
+        vit->Ans[midpoint[b]] = state;
+    }
+    return CONNECT_OK;
+}
+
+
+static int answer_states_valid(void) {
+    for (int i = 0; i < obserRouteLEN; ++i) {
+        if (vit->Ans[i] < 0 || vit->Ans[i] >= K_STATE) return 0;
+    }
+    return 1;
+}
+
 void nvviter(int L, int R, int midpoint, ElementType T1[2][K_STATE], int T2[2][K_STATE]) {
     int T = vit->Obroute[L];
     if (L == 0) {
@@ -304,6 +387,22 @@ void nvviter(int L, int R, int midpoint, ElementType T1[2][K_STATE], int T2[2][K
             T2[0][i] = state;
         }
     }
+    if (L == R)
+    {
+        if (L == 0 || vit->Ans[L] < 0 || vit->Ans[L] >= K_STATE)
+        {
+            ElementType best_score = T1[0][0];
+            int best_state = 0;
+            for (register int i = 1; i < K_STATE; ++i)
+            {
+                if (T1[0][i] > best_score)
+                    best_state = i, best_score = T1[0][i];
+            }
+            vit->Ans[L] = best_state;
+        }
+        return;
+    }
+
 
     register ElementType score, tmp, ktmp;
     register int arg, cur = 0;
@@ -335,6 +434,77 @@ void nvviter(int L, int R, int midpoint, ElementType T1[2][K_STATE], int T2[2][K
     vit->Ans[midpoint] = T2[cur][arg];
 }
 
+int nvviter_checked(int L, int R, int midpoint, ElementType T1[2][K_STATE], int T2[2][K_STATE]) {
+    int T = vit->Obroute[L];
+    if (L == 0) {
+        for (register int i = 0; i < K_STATE; ++i) T1[0][i] = vit->Pi[i] + vit->B[T][i];
+    } else {
+        register int state = vit->Ans[L - 1];
+        for (register int i = 0; i < K_STATE; ++i) {
+            T1[0][i] = vit->A[i][state] + vit->B[T][i];
+            T2[0][i] = state;
+        }
+    }
+    if (L == R) {
+        if (vit->Ans[L] >= 0 && vit->Ans[L] < K_STATE) return CONNECT_OK;
+
+        ElementType best_score = T1[0][0];
+        int best_state = 0;
+        for (register int i = 1; i < K_STATE; ++i) {
+            if (T1[0][i] > best_score) best_state = i, best_score = T1[0][i];
+        }
+        if (best_score == ElementTypeNegMin || best_state < 0 || best_state >= K_STATE) return CONNECT_FAILED;
+        vit->Ans[L] = best_state;
+        return CONNECT_OK;
+    }
+
+
+    register ElementType score, tmp, ktmp;
+    register int arg, cur = 0;
+    for (register int j = L + 1; j <= R; ++j) {
+        T = vit->Obroute[j];
+        for (register int i = 0; i < K_STATE; ++i) {
+            score = ElementTypeNegMin;
+            arg = -1;
+            tmp = vit->B[T][i];
+            for (register int k = 0; k < K_STATE; ++k) {
+                ktmp = tmp + T1[cur][k] + vit->A[i][k];
+                if (ktmp > score) arg = k, score = ktmp;
+            }
+            T1[cur ^ 1][i] = score;
+            T2[cur ^ 1][i] = (j > midpoint + 1 ? T2[cur][arg] : arg);
+        }
+        cur ^= 1;
+    }
+
+    int status = CONNECT_OK;
+    arg = vit->Ans[R];
+    if (L == 0 && R == obserRouteLEN - 1) {
+        score = T1[cur][0];
+        arg = 0;
+        for (register int i = 1; i < K_STATE; ++i) {
+            if (T1[cur][i] > score) arg = i, score = T1[cur][i];
+        }
+        vit->Ans[R] = arg;
+    }
+
+    if (arg < 0 || arg >= K_STATE || T1[cur][arg] == ElementTypeNegMin) {
+        status = CONNECT_FAILED;
+        score = T1[cur][0];
+        arg = 0;
+        for (register int i = 1; i < K_STATE; ++i) {
+            if (T1[cur][i] > score) arg = i, score = T1[cur][i];
+        }
+    }
+
+    int mid_state = T2[cur][arg];
+    if (mid_state < 0 || mid_state >= K_STATE) {
+        status = CONNECT_FAILED;
+        mid_state = arg;
+    }
+    vit->Ans[midpoint] = mid_state;
+    return status;
+}
 void *worker(void *arg) {
     WorkerContext *ctx = (WorkerContext*)arg;
     int my_id = ctx->thread_id;
@@ -347,6 +517,7 @@ void *worker(void *arg) {
 #endif
 
     while (1) {
+        if (atomic_load_explicit(&segment_failure_requested, memory_order_acquire)) return NULL;
         int task = pop_bottom(&deques[my_id]);
 
         if (task == -1) {
@@ -376,13 +547,17 @@ void *worker(void *arg) {
 #if ENABLE_STATS
             clock_gettime(CLOCK_REALTIME, &active_start);
 #endif
-            nvviter(L, R, mid, T1, T2);
+            int status = nvviter_checked(L, R, mid, T1, T2);
 #if ENABLE_STATS
             clock_gettime(CLOCK_REALTIME, &active_end);
             scheduler_stats[my_id].tasks_done++;
             scheduler_stats[my_id].active_time += elapsed_seconds(active_start, active_end);
 #endif
-
+            if (status != CONNECT_OK) {
+                atomic_store_explicit(&segment_failure_requested, 1, memory_order_release);
+                return NULL;
+            }
+            if (atomic_load_explicit(&segment_failure_requested, memory_order_acquire)) return NULL;
             if (R <= L + 1) continue;
 
             push_bottom(&deques[my_id], transQ(L, mid));
@@ -413,6 +588,7 @@ void *worker(void *arg) {
 void* sw_worker(void* arg) {
     SW_Task* task = (SW_Task*)arg;
     int target = task->target_idx;
+    task->failed = 0;
 #if ENABLE_STATS
     task->counted = target < obserRouteLEN - 1;
     task->converged = 0;
@@ -423,10 +599,6 @@ void* sw_worker(void* arg) {
 
     int L = target - SW_WARM_UP;
     if (L < 0) L = 0;
-
-    int R = target + SW_LOOK_AHEAD;
-    if (R >= obserRouteLEN) R = obserRouteLEN - 1;
-    (void)R;
 
     ElementType T1[2][K_STATE];
     int T2[2][K_STATE];
@@ -467,7 +639,27 @@ void* sw_worker(void* arg) {
 
         cur ^= 1;
 
-        if (current_idx >= target + SW_LOOK_AHEAD) {
+        if (target == obserRouteLEN - 1 && current_idx >= target) {
+            ElementType max_score = T1[cur][0];
+            int best_state = 0;
+            for (int i = 1; i < K_STATE; ++i) {
+                if (T1[cur][i] > max_score) {
+                    max_score = T1[cur][i];
+                    best_state = i;
+                }
+            }
+            if (max_score != ElementTypeNegMin && best_state >= 0 && best_state < K_STATE) {
+                vit->Ans[target] = best_state;
+#if ENABLE_STATS
+                task->answer_state = best_state;
+#endif
+                return NULL;
+            }
+            task->failed = 1;
+            return NULL;
+        }
+
+        if (current_idx > target) {
             int converged = 1;
             int first_traceback = T2[cur][0];
 
@@ -494,30 +686,45 @@ void* sw_worker(void* arg) {
         current_idx++;
     }
 
-    ElementType max_score = T1[cur][0];
-    int best_state = 0;
-    for (int i = 1; i < K_STATE; ++i) {
-        if (T1[cur][i] > max_score) {
-            max_score = T1[cur][i];
-            best_state = i;
-        }
-    }
-
-    if (current_idx - 1 == obserRouteLEN - 1) vit->Ans[obserRouteLEN - 1] = best_state;
-    if (target < obserRouteLEN - 1) vit->Ans[target] = T2[cur][best_state];
+    task->failed = 1;
 #if ENABLE_STATS
-    if (task->counted) {
-        task->fallback = 1;
-        task->lookahead_used = (current_idx - 1) - target;
-        task->answer_state = vit->Ans[target];
-    }
+    if (task->counted) task->lookahead_used = (current_idx - 1) - target;
 #endif
-
     return NULL;
+}
+
+
+static void reset_segment_runtime(void) {
+    atomic_store_explicit(&active_threads, MAX_THREADS, memory_order_relaxed);
+    atomic_store_explicit(&segment_failure_requested, 0, memory_order_relaxed);
+    for (int i = 0; i < MAX_THREADS; ++i) {
+        atomic_store_explicit(&deques[i].top, 0, memory_order_relaxed);
+        atomic_store_explicit(&deques[i].bottom, 0, memory_order_relaxed);
+    }
+}
+
+static void enqueue_segment_roots(int N, int *midpoint, int has_boundaries) {
+    if (!has_boundaries) {
+        push_bottom(&deques[0], transQ(0, obserRouteLEN - 1));
+        return;
+    }
+    push_bottom(&deques[0], transQ(0, midpoint[0]));
+    for (int i = 0; i + 2 < N; ++i) {
+        push_bottom(&deques[i + 1], transQ(midpoint[i] + 1, midpoint[i + 1]));
+    }
+    push_bottom(&deques[N - 1], transQ(midpoint[N - 2] + 1, obserRouteLEN - 1));
+}
+
+static void run_segment_workers(void) {
+    for (int i = 0; i < MAX_THREADS; ++i) pthread_create(&workers[i].thread, NULL, worker, &workers[i]);
+    for (int i = 0; i < MAX_THREADS; ++i) pthread_join(workers[i].thread, NULL);
 }
 
 void calc() {
     int N = MAX_THREADS;
+    int midpoint[MAX_THREADS];
+    int has_segment_boundaries = 0;
+    for (int i = 0; i < obserRouteLEN; ++i) vit->Ans[i] = -1;
 
     atomic_init(&active_threads, MAX_THREADS);
 #if ENABLE_STATS
@@ -530,7 +737,7 @@ void calc() {
     }
 
     if (N > 2 && obserRouteLEN >= N << 1) {
-        int midpoint[N];
+        has_segment_boundaries = 1;
         struct timespec time3 = {0, 0}, time4 = {0, 0};
         clock_gettime(CLOCK_REALTIME, &time3);
 
@@ -543,11 +750,7 @@ void calc() {
             if (gap_extra) { --gap_extra; ++midpoint[i]; }
         }
 
-        if (midpoint[N - 2] + SW_LOOK_AHEAD < obserRouteLEN - 1) {
-            midpoint[N - 1] = obserRouteLEN - 1;
-        } else {
-            N--;
-        }
+        midpoint[N - 1] = obserRouteLEN - 1;
 
         pthread_t sw_threads[N];
         SW_Task sw_tasks[N];
@@ -557,6 +760,26 @@ void calc() {
         }
 
         for (int i = 0; i < N; ++i) pthread_join(sw_threads[i], NULL);
+
+        int boundary_redivide = 0;
+        for (int i = 0; i < N; ++i) {
+            if (sw_tasks[i].failed) {
+                boundary_redivide = 1;
+                break;
+            }
+        }
+        if (boundary_redivide) {
+            ElementType redivide_scores[2][K_STATE];
+            int redivide_trace[2][MAX_THREADS][K_STATE];
+            if (nvviter_ndivide_checked(0, obserRouteLEN - 1, N, midpoint,
+                                        redivide_scores, redivide_trace) != CONNECT_OK) {
+                fprintf(stderr, "[Error] FLASH-paral boundary re-divide failed; input data or model contains an unreachable path.\n");
+                exit(1);
+            }
+#if ENABLE_STATS
+            for (int i = 0; i < N; ++i) sw_tasks[i].answer_state = vit->Ans[midpoint[i]];
+#endif
+        }
 
         clock_gettime(CLOCK_REALTIME, &time4);
         double first_stage_time = (time4.tv_sec - time3.tv_sec) + (time4.tv_nsec - time3.tv_nsec) * 1e-9;
@@ -577,6 +800,7 @@ void calc() {
         printf("boundary_total: %d\n", boundary_total);
         printf("boundary_converged: %d\n", boundary_converged);
         printf("boundary_fallback: %d\n", boundary_fallback);
+        printf("repair_tasks: %d\n", boundary_redivide);
         printf("avg_lookahead_used: %lf\n", avg_lookahead_used);
         printf("max_lookahead_used: %d\n", max_lookahead_used);
         printf("boundary_targets: [");
@@ -587,21 +811,39 @@ void calc() {
         puts("]");
 #endif
 
-        push_bottom(&deques[0], transQ(0, midpoint[0]));
-        for (register int i = 0; i + 2 < N; ++i) {
-            push_bottom(&deques[i + 1], transQ(midpoint[i] + 1, midpoint[i + 1]));
-        }
-        push_bottom(&deques[N - 1], transQ(midpoint[N - 2] + 1, obserRouteLEN - 1));
-    } else {
-        push_bottom(&deques[0], transQ(0, obserRouteLEN - 1));
     }
+
+    reset_segment_runtime();
+    enqueue_segment_roots(N, midpoint, has_segment_boundaries);
 
 #if ENABLE_STATS
     struct timespec task_time_start, task_time_end;
     clock_gettime(CLOCK_REALTIME, &task_time_start);
 #endif
-    for (int i = 0; i < MAX_THREADS; i++) pthread_create(&workers[i].thread, NULL, worker, &workers[i]);
-    for (int i = 0; i < MAX_THREADS; i++) pthread_join(workers[i].thread, NULL);
+    run_segment_workers();
+    if (atomic_load_explicit(&segment_failure_requested, memory_order_acquire)) {
+        if (!has_segment_boundaries) {
+            fprintf(stderr, "[Error] FLASH-paral whole-range segment connection failed.\n");
+            exit(1);
+        }
+        ElementType repair_scores[2][K_STATE];
+        int repair_trace[2][MAX_THREADS][K_STATE];
+        if (nvviter_ndivide_checked(0, obserRouteLEN - 1, N, midpoint, repair_scores, repair_trace) != CONNECT_OK) {
+            fprintf(stderr, "[Error] FLASH-paral segment recovery re-divide failed.\n");
+            exit(1);
+        }
+        reset_segment_runtime();
+        enqueue_segment_roots(N, midpoint, 1);
+        run_segment_workers();
+        if (atomic_load_explicit(&segment_failure_requested, memory_order_acquire)) {
+            fprintf(stderr, "[Error] FLASH-paral segment connection failed after re-divide.\n");
+            exit(1);
+        }
+    }
+    if (!answer_states_valid()) {
+        fprintf(stderr, "[Error] FLASH-paral segment connection produced an invalid path.\n");
+        exit(1);
+    }
 #if ENABLE_STATS
     clock_gettime(CLOCK_REALTIME, &task_time_end);
     print_scheduler_stats(elapsed_seconds(task_time_start, task_time_end));

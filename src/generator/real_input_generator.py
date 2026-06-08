@@ -15,6 +15,16 @@ VERBOSE = False
 epsilon_log = 1E-80
 
 
+def json_numpy_default(value):
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        return float(value)
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    raise TypeError(f"Object of type {value.__class__.__name__} is not JSON serializable")
+
+
 def matrix_stats(matrix):
     edge_count = int(np.count_nonzero(matrix > 0))
     n_states = int(matrix.shape[0])
@@ -494,23 +504,24 @@ def process_export(output_dir, iscpfname, ihmmfname, target_K=None, target_T=512
         print("Warning: Start state (!ENTER/h#) not found in sampled graph. Using uniform Pi.")
         pi_vector[:] = np.log(1.0 / n_states_reduced)
 
-    # 导出全局矩阵 A 和 Pi
-    np.savetxt(os.path.join(output_dir, "A.txt"), reduced_matrix, delimiter='\t')
+    # 按 K 保存模型矩阵，避免 real_scale_matrix 中不同规模相互覆盖。
+    model_suffix = str(n_states_reduced)
+    np.savetxt(os.path.join(output_dir, f"A_{model_suffix}.txt"), reduced_matrix, delimiter='\t')
     
     pi_prob_vector = np.exp(pi_vector)
     if pi_prob_vector.sum() > 0:
         pi_prob_vector /= pi_prob_vector.sum()
-    np.savetxt(os.path.join(output_dir, "Pi.txt"), pi_prob_vector)
+    np.savetxt(os.path.join(output_dir, f"Pi_{model_suffix}.txt"), pi_prob_vector)
     
     with open(os.path.join(output_dir, "state_map.txt"), "w") as f:
         for k, v in reduced_map.items():
             f.write(f"{k} {v}\n")
 
     with open(os.path.join(output_dir, "sampling_metadata.json"), "w", encoding="utf-8") as f:
-        json.dump(sampling_metadata, f, indent=2, ensure_ascii=False)
+        json.dump(sampling_metadata, f, indent=2, ensure_ascii=False, default=json_numpy_default)
 
-    print(f">>> Saved A.txt shape: {reduced_matrix.shape}")
-    print(f">>> Saved Pi.txt shape: {pi_vector.shape}")
+    print(f">>> Saved A_{model_suffix}.txt shape: {reduced_matrix.shape}")
+    print(f">>> Saved Pi_{model_suffix}.txt shape: {pi_vector.shape}")
 
     print(">>> 7. Computing B for all files in SCP...")
     likelihoods_computer = functools.partial(compute_likelihoods, reduced_gmms)

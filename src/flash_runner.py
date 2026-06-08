@@ -135,7 +135,7 @@ def check_and_generate_real_data(p, data_path):
     n_total = p.get('N', 10)
     files_missing = False
 
-    if not (data_path / 'A.txt').exists() or not (data_path / 'Pi.txt').exists():
+    if not (data_path / f"A_{p['K_STATE']}.txt").exists() or not (data_path / f"Pi_{p['K_STATE']}.txt").exists():
         files_missing = True
     for i in range(1, n_total + 1):
         if not (data_path / f"B_{p['K_STATE']}_{p['obserRouteLEN']}_{i}.txt").exists():
@@ -224,6 +224,9 @@ def materialize_source(program_name, mode, p, paths):
     source_path = paths['common_path'] / COMMON_PROGRAM_SOURCES[program_name]
     content = source_path.read_text(encoding='utf-8')
     content = replace_common_macros(content, mode, p, paths['data_path'])
+    if mode == 'real':
+        content = content.replace('InitElement(vit, "Pi", "Pi.txt");', f'InitElement(vit, "Pi", "Pi_{p["K_STATE"]}.txt");')
+        content = content.replace('InitElement(vit, "A", "A.txt");', f'InitElement(vit, "A", "A_{p["K_STATE"]}.txt");')
 
     modified_name = f'{program_name}_modified'
     modified_source = paths['modified_path'] / f'{modified_name}.c'
@@ -765,20 +768,23 @@ def load_task_config(config_path):
 
 def select_task_names(config, requested):
     available = config['tasks']
+    groups = config.get('task_groups', {})
     if not requested:
-        default_tasks = config.get('default_tasks')
-        if default_tasks:
-            return default_tasks if isinstance(default_tasks, list) else [default_tasks]
-        return list(available.keys())
+        requested = config.get('default_tasks') or list(available.keys())
+    if isinstance(requested, str):
+        requested = [requested]
 
-    names = []
+    selected = []
     for chunk in requested:
-        names.extend(item.strip() for item in chunk.split(',') if item.strip())
-    for name in names:
-        if name not in available:
-            supported = ', '.join(sorted(available))
-            raise ValueError(f'unknown task {name!r}; supported tasks: {supported}')
-    return names
+        for name in (item.strip() for item in chunk.split(',') if item.strip()):
+            expanded = groups.get(name, [name])
+            for task_name in expanded:
+                if task_name not in available:
+                    supported = ', '.join(sorted(set(available) | set(groups)))
+                    raise ValueError(f'unknown task {task_name!r}; supported tasks/groups: {supported}')
+                if task_name not in selected:
+                    selected.append(task_name)
+    return selected
 
 
 def apply_force_generate(parameters, force_generate):
