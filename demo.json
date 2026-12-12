@@ -1,0 +1,49 @@
+{
+  "input": {
+    "mode": "simu",
+    "directory": "data/demo",
+    "suffix": "K32_T128_pA0.250_pB1.000_s7_rand",
+    "K": 32,
+    "T": 128,
+    "symbols": 8
+  },
+  "output_dir": "output/demo",
+  "beam_width": 16,
+  "defines": {
+    "ENABLE_P2_WINDOW_INIT": 1
+  },
+  "runs": [
+    {
+      "program": "vanilla",
+      "threads": 1
+    },
+    {
+      "program": "flash",
+      "threads": 2
+    },
+    {
+      "program": "flash-cet",
+      "threads": 2
+    },
+    {
+      "program": "flash-cet-cgpi",
+      "threads": 2
+    },
+    {
+      "program": "flash-plus",
+      "threads": 2
+    },
+    {
+      "program": "flash-bs",
+      "threads": 2
+    },
+    {
+      "program": "flash-bs-cet-cgpi",
+      "threads": 2
+    },
+    {
+      "program": "flash-plus-bs",
+      "threads": 2
+    }
+  ]
+}

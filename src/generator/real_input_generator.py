@@ -1,19 +1,19 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-
 import os,sys,copy,json
 import numpy as np
 from numpy import linalg
 import functools
 import argparse
 import random
+import tempfile
+import shutil
+import hashlib
 from collections import defaultdict, deque
 import htkmfc
 from multiprocessing import Pool, cpu_count
+from input_integrity import save_array_atomic,validate_b_file
 
 VERBOSE = False
 epsilon_log = 1E-80
-
 
 def json_numpy_default(value):
     if isinstance(value, np.integer):
@@ -24,6 +24,13 @@ def json_numpy_default(value):
         return value.tolist()
     raise TypeError(f"Object of type {value.__class__.__name__} is not JSON serializable")
 
+def save_b_atomic(path, matrix, expected_shape):
+
+    if matrix.shape != expected_shape or any(n <= 0 for n in expected_shape):
+        raise ValueError(f"B shape {matrix.shape} != expected nonempty shape {expected_shape}")
+    if not np.isfinite(matrix).all() or (matrix < 0).any():
+        raise ValueError("B contains nonfinite or negative likelihoods")
+    save_array_atomic(path,matrix,delimiter='\t')
 
 def matrix_stats(matrix):
     edge_count = int(np.count_nonzero(matrix > 0))
@@ -40,7 +47,7 @@ def matrix_stats(matrix):
     }
 
 def repair_and_normalize_sampled_matrix(new_matrix, original_matrix, sorted_indices):
-    """Normalize a sampled subgraph and repair rows that lost all outgoing edges."""
+
     index_lookup = {old_idx: new_idx for new_idx, old_idx in enumerate(sorted_indices)}
     dead_row_repairs = 0
     self_loop_repairs = 0
@@ -123,43 +130,36 @@ def perform_snowball_sampling(linear_trans_mat, gmms_, old_map, target_K, seed=N
         return linear_trans_mat, gmms_, old_map, metadata
 
     print(f"Snowball: Sampling N={N} -> K={target_K}...")
-    
-    # 1. 初始集合
-    selected_indices = {0} # 从起始状态开始
+
+    selected_indices = {0}          
     all_indices = set(range(N))
     current_node = 0
-    
-    # 为了防止死循环，设置一个尝试计数器
+
     attempts = 0
     max_attempts = target_K * 10 
 
     while len(selected_indices) < target_K and attempts < max_attempts:
         attempts += 1
-        
-        # 寻找当前节点所有的有效后续状态（概率 > 0）
+
         probs = linear_trans_mat[current_node, :]
-        # 找到所有未被选中的邻居
+                     
         neighbors = np.where(probs > 0)[0]
         unselected_neighbors = [n for n in neighbors if n not in selected_indices]
         
         if unselected_neighbors:
-            # 优先从没选过的邻居里选一个
+                           
             next_node = rng.choice(unselected_neighbors)
             selected_indices.add(next_node)
             current_node = next_node
         else:
-            # 【关键改进】如果没有未选邻居，不再只随机挑已有的，而是强制从全局中找一个
-            # 这种策略能打破“局部闭环”
+
             remaining = list(all_indices - selected_indices)
             if not remaining: break
-            
-            # 寻找与当前集合有连接的外部节点（扩张边缘）
-            # 或者直接随机选一个新起点开始新一轮路径游走
+
             next_node = rng.choice(remaining)
             selected_indices.add(next_node)
             current_node = next_node
 
-    # 2. 如果采样数量仍然不足（通常不会发生），补齐到 target_K
     if len(selected_indices) < target_K:
         remaining = list(all_indices - selected_indices)
         needed = target_K - len(selected_indices)
@@ -168,7 +168,6 @@ def perform_snowball_sampling(linear_trans_mat, gmms_, old_map, target_K, seed=N
     sorted_indices = sorted(list(selected_indices))
     print(f"Snowball: Final sampling count: {len(sorted_indices)}")
 
-    # 3. 矩阵重构与归一化
     new_matrix = linear_trans_mat[np.ix_(sorted_indices, sorted_indices)]
     repair_stats = repair_and_normalize_sampled_matrix(new_matrix, linear_trans_mat, sorted_indices)
                 
@@ -181,7 +180,6 @@ def perform_snowball_sampling(linear_trans_mat, gmms_, old_map, target_K, seed=N
     )
     
     return new_matrix, new_gmms, new_map, metadata
-
 
 def find_preferred_start_state(old_map):
     priorities = ("ENTER", "H#", "SIL", "SP")
@@ -278,7 +276,6 @@ def perform_connected_sampling(linear_trans_mat, gmms_, old_map, target_K, seed=
 
     return new_matrix, new_gmms, new_map, metadata
 
-
 def precompute_det_inv(gmms, transitions_dict):
     ret = []
     sorted_phones = sorted(transitions_dict.items(), key=lambda item: item[1].phn_id)
@@ -301,7 +298,7 @@ def precompute_det_inv(gmms, transitions_dict):
     return ret
 
 def compute_likelihoods(gmms_, mat):
-    # 计算 B 矩阵 (Log Emissions)
+                             
     ret = np.ndarray((mat.shape[0], len(gmms_)), dtype="float64")
     ret[:] = 0.0
     for state_id, mixture in enumerate(gmms_):
@@ -339,7 +336,7 @@ def parse_hmm(f):
         elif '<NUMSTATES>' in line:
             numstate = max(numstate,int(line.strip().split()[1]) - 2)
             n_states_tot += int(line.strip().split()[1]) - 2
-    transitions = ({}, np.ndarray((n_states_tot, n_states_tot), dtype='float64'))
+    transitions = ({}, np.zeros((n_states_tot, n_states_tot), dtype='float64'))
     TRAN = {}
     STAT = {}
     gmms = {}
@@ -352,6 +349,8 @@ def parse_hmm(f):
     for i, line in enumerate(l):
         if '<BEGINHMM>' in line:
             inhmm = True
+        elif '<ENDHMM>' in line:
+            inhmm = False
         elif '~t' in line:
             tp = clean(line).split()[1].strip('"')
             if inhmm:
@@ -359,9 +358,9 @@ def parse_hmm(f):
                 transitions[0][phn] = Phone(phn_id, phn)
                 for j in range(n_st):
                     transitions[0][phn].update(current_states_numbers + j)
-                    transitions[1][current_states_numbers + j] = \
-                        [0.0 for tmp_k in range(current_states_numbers)] + \
-                        TRAN[tp][j] + \
+                    transitions[1][current_states_numbers + j] =\
+                        [0.0 for tmp_k in range(current_states_numbers)] +\
+                        TRAN[tp][j] +\
                         [0.0 for tmp_k in range(n_states_tot - current_states_numbers - n_st)]
                 current_states_numbers += n_st
         elif '<TRANSP>' in line:
@@ -385,10 +384,12 @@ def parse_hmm(f):
             phn_id += 1
             gmms[phn] = []
 
+    if current_states_numbers!=n_states_tot or sum(len(v) for v in gmms.values())!=n_states_tot:
+        raise ValueError('HMM transition/state/GMM counts disagree')
     return n_states_tot, transitions, gmms
 
 def initialize_transitions(trans):
-    # 简化版初始化，仅做平滑
+                 
     for phn1, phone1 in trans[0].items():
         if phn1 == '!EXIT':
             trans[1][phone1.to_ind[-1]][:] = 0.0
@@ -416,53 +417,101 @@ def penalty_scale_linear(trans, insertion_penalty_linear=1.0, scale_factor=1.0):
     return (trans[0], linear_trans)
 
 class ExportLoop(object):
-    def __init__(self, comp_likelihoods, output_dir):
+    def __init__(self, comp_likelihoods, output_dir, scp_dir=None, project_root=None,expected_states=None):
         self.comp_likelihoods = comp_likelihoods
         self.output_dir = output_dir
+        self.scp_dir = scp_dir
+        self.project_root = project_root
+        self.expected_states=expected_states
+
+    @staticmethod
+    def output_name(line):
+        parts=os.path.normpath(line.strip()).split(os.sep)
+        parts=parts[-3:]
+        parts[-1]=os.path.splitext(parts[-1])[0]
+        return '_'.join(parts)+'_B.txt'
+
+    def resolve_input_path(self, path):
+        candidates = [path]
+
+        if not os.path.isabs(path):
+            if self.scp_dir:
+                candidates.append(os.path.join(self.scp_dir, path))
+            if self.project_root:
+                stripped = path[2:] if path.startswith("./") else path
+                candidates.append(os.path.join(self.project_root, stripped))
+
+            if path.startswith("./"):
+                candidates.append(path.replace("./", "./FLASH/", 1))
+                candidates.append(path.replace("./", "./FlashPlus/", 1))
+            else:
+                candidates.append(os.path.join("./FLASH", path))
+                candidates.append(os.path.join("./FlashPlus", path))
+
+        for candidate in candidates:
+            normalized = os.path.normpath(candidate)
+            if os.path.exists(normalized):
+                return normalized
+
+        raise FileNotFoundError(" or ".join(os.path.normpath(candidate) for candidate in candidates))
 
     def __call__(self, line):
         cline = clean(line)
 
-        path_parts = cline.strip().split(os.sep)
-        if len(path_parts) >= 3:
-            last_three = path_parts[-3:]
-            last_three[-1] = os.path.splitext(last_three[-1])[0]
-            base_name = "_".join(last_three)
-        else:
-            base_name = os.path.splitext(os.path.basename(cline))[0]
-
-        if not os.path.exists(cline):
-            if cline.startswith("./"):
-                alternative_path = cline.replace("./", "./FLASH/", 1)
-            else:
-                alternative_path = os.path.join("./FLASH", cline)
-        
-            if os.path.exists(alternative_path):
-                cline = alternative_path
-            else:
-                print(f"Error: File not found: {cline} or {alternative_path}")
+        name=self.output_name(cline)
+        base_name=name[:-6]
 
         try:
-            # 1. 读取 Observation (O)
-            htk_reader = htkmfc.HTKFeat_read(cline)
-            observation = htk_reader.getall() # (T, D)
+            cline = self.resolve_input_path(cline)
+                                   
+            with htkmfc.HTKFeat_read(cline) as htk_reader:
+                expected_frames = htk_reader.n_frames
+                observation = htk_reader.getall()         
+            if observation.ndim != 2 or observation.shape[0] != expected_frames or expected_frames <= 0:
+                raise ValueError(f"invalid MFC frame count: {observation.shape}, expected {expected_frames}")
+            if not np.isfinite(observation).all():
+                raise ValueError("MFC contains nonfinite features")
 
-            # 2. 计算 Emission Probability (B)
             b_matrix = self.comp_likelihoods(observation)
-            
-            # 3. 保存为 TXT
+
             b_path = os.path.join(self.output_dir, f"{base_name}_B.txt")
-            np.savetxt(b_path, b_matrix, delimiter='\t')
+            expected_states = self.expected_states if self.expected_states is not None else b_matrix.shape[1]
+            save_b_atomic(b_path,b_matrix,(expected_frames,expected_states))
+            validate_b_file(b_path,expected_states,expected_frames)
 
             print(f"{base_name} shap[0]: {b_matrix.shape[0]} shape[1] {b_matrix.shape[1]}")
             
             return f"Processed: {base_name} (T={observation.shape[0]})"
         except Exception as e:
-            return f"Error processing {base_name}: {str(e)}"
+            raise RuntimeError(f"Error processing {base_name}: {str(e)}") from e
 
 def process_export(output_dir, iscpfname, ihmmfname, target_K=None, target_T=512, target_N=10, sample_mode="snowball", seed=26):
+
+    output_dir=os.path.abspath(output_dir)
+    if os.path.exists(output_dir) and (not os.path.isdir(output_dir) or os.listdir(output_dir)):
+        raise ValueError('output directory must be absent or empty; use a new dataset directory')
+    os.makedirs(os.path.dirname(output_dir),exist_ok=True)
+    stage=tempfile.mkdtemp(prefix='.real_export_',dir=os.path.dirname(output_dir))
+    try:
+        _process_export_into(stage,iscpfname,ihmmfname,target_K,target_T,target_N,sample_mode,seed)
+        if os.path.exists(output_dir) and os.listdir(output_dir):
+            raise ValueError('output directory changed during export')
+        os.replace(stage,output_dir)
+    finally:
+        if os.path.exists(stage):shutil.rmtree(stage)
+
+def _process_export_into(output_dir, iscpfname, ihmmfname, target_K=None, target_T=512, target_N=10, sample_mode="snowball", seed=26):
+    if target_T <= 0 or target_N <= 0:
+        raise ValueError("target_T and target_N must be positive")
+    if target_K is not None and target_K<=0:
+        raise ValueError('target_K must be positive')
     if not os.path.exists(output_dir):
         os.makedirs(output_dir)
+
+    metadata_path = os.path.join(output_dir, "sampling_metadata.json")
+
+    if os.path.exists(metadata_path):
+        os.unlink(metadata_path)
 
     print(">>> 1. Parsing HMM...")
     with open(ihmmfname) as ihmmf:
@@ -488,15 +537,20 @@ def process_export(output_dir, iscpfname, ihmmfname, target_K=None, target_T=512
         )
     else:
         raise ValueError(f"Unsupported sample_mode: {sample_mode}")
+
+    sampling_metadata["seed"] = seed
+    sampling_metadata["sample_mode"] = sample_mode
+    sampling_metadata["target_K"] = target_K
+    sampling_metadata["target_T"] = target_T
     
     n_states_reduced = reduced_matrix.shape[0]
-    pi_vector = np.ones(n_states_reduced, dtype=np.float64) * -1e10 # Log 0
+    pi_vector = np.ones(n_states_reduced, dtype=np.float64) * -1e10        
     
     start_found = False
     for idx, name in reduced_map.items():
-        # 典型的 HTK 起始状态命名
+                        
         if 'ENTER' in name or 'h#[2]' in name:
-            pi_vector[idx] = 0.0 # Log 1
+            pi_vector[idx] = 0.0        
             start_found = True
             print(f"Found Start State: Index {idx} ({name})")
     
@@ -504,21 +558,19 @@ def process_export(output_dir, iscpfname, ihmmfname, target_K=None, target_T=512
         print("Warning: Start state (!ENTER/h#) not found in sampled graph. Using uniform Pi.")
         pi_vector[:] = np.log(1.0 / n_states_reduced)
 
-    # 按 K 保存模型矩阵，避免 real_scale_matrix 中不同规模相互覆盖。
     model_suffix = str(n_states_reduced)
-    np.savetxt(os.path.join(output_dir, f"A_{model_suffix}.txt"), reduced_matrix, delimiter='\t')
+    if not np.isfinite(reduced_matrix).all() or (reduced_matrix<0).any() or not np.allclose(reduced_matrix.sum(axis=1),1):
+        raise ValueError('invalid sampled transition matrix')
+    save_array_atomic(os.path.join(output_dir, f"A_{model_suffix}.txt"), reduced_matrix, delimiter='\t')
     
     pi_prob_vector = np.exp(pi_vector)
     if pi_prob_vector.sum() > 0:
         pi_prob_vector /= pi_prob_vector.sum()
-    np.savetxt(os.path.join(output_dir, f"Pi_{model_suffix}.txt"), pi_prob_vector)
+    save_array_atomic(os.path.join(output_dir, f"Pi_{model_suffix}.txt"), pi_prob_vector)
     
     with open(os.path.join(output_dir, "state_map.txt"), "w") as f:
         for k, v in reduced_map.items():
             f.write(f"{k} {v}\n")
-
-    with open(os.path.join(output_dir, "sampling_metadata.json"), "w", encoding="utf-8") as f:
-        json.dump(sampling_metadata, f, indent=2, ensure_ascii=False, default=json_numpy_default)
 
     print(f">>> Saved A_{model_suffix}.txt shape: {reduced_matrix.shape}")
     print(f">>> Saved Pi_{model_suffix}.txt shape: {pi_vector.shape}")
@@ -526,25 +578,31 @@ def process_export(output_dir, iscpfname, ihmmfname, target_K=None, target_T=512
     print(">>> 7. Computing B for all files in SCP...")
     likelihoods_computer = functools.partial(compute_likelihoods, reduced_gmms)
     
-    exporter = ExportLoop(likelihoods_computer, output_dir)
+    scp_dir = os.path.dirname(os.path.abspath(iscpfname))
+    project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    exporter = ExportLoop(likelihoods_computer, output_dir, scp_dir=scp_dir, project_root=project_root,expected_states=n_states_reduced)
     
     with open(iscpfname, encoding='utf-8') as iscpf:
         files = [line.strip() for line in iscpf if line.strip()]
-    
-    # 并行处理
-    p = Pool(cpu_count())
-    results = p.map(exporter, files)
-    p.close()
-    p.join()
 
-    # =========== 新增部分：读取B，截断与拼接 ===========
+    if not files:
+        raise ValueError("SCP has no input utterances")
+    names=[exporter.output_name(line) for line in files]
+    if len(set(names))!=len(names):
+        raise ValueError('duplicate source IDs/output filenames in SCP')
+                                                                                  
+    workers=min(4,len(files),len(os.sched_getaffinity(0)) if hasattr(os,'sched_getaffinity') else cpu_count())
+    with Pool(workers) as pool:
+        results = pool.map(exporter, files)
+    for result in results:
+        print(result)
+
     print(f"\n>>> 8. Post-processing: Truncating and concatenating B matrices into {target_N} files of length {target_T}...")
-    b_files = [os.path.join(output_dir, f) for f in os.listdir(output_dir) if f.endswith("_B.txt")]
+    b_files = [os.path.join(output_dir,name) for name in names]
     b_files.sort()
 
     if not b_files:
-        print("Error: No _B.txt files found for post-processing.")
-        return
+        raise ValueError("No _B.txt files found for post-processing")
 
     out_count = 0
     buffer = []
@@ -552,31 +610,42 @@ def process_export(output_dir, iscpfname, ihmmfname, target_K=None, target_T=512
     K_actual = n_states_reduced
 
     while out_count < target_N:
-        curr_file = b_files[file_idx % len(b_files)] # 当文件不够时，自动循环取值
-        # ndmin=2 确保即使只有一行也会被当作二维矩阵处理
+        curr_file = b_files[file_idx % len(b_files)]                
+                                     
         b_mat = np.loadtxt(curr_file, delimiter='\t', ndmin=2) 
         
-        if b_mat.size > 0:
-            buffer.append(b_mat)
+        if b_mat.size == 0 or b_mat.shape[1] != K_actual or not np.isfinite(b_mat).all() or (b_mat < 0).any():
+            raise ValueError(f"invalid source B: {curr_file}")
+        buffer.append(b_mat)
         
         if buffer:
             combined = np.vstack(buffer)
-            
-            # 当累积的行数满足指定长度 T 时，进行截断并输出
+
             while combined.shape[0] >= target_T and out_count < target_N:
                 chunk = combined[:target_T, :]
                 out_count += 1
                 out_filename = os.path.join(output_dir, f"B_{K_actual}_{target_T}_{out_count}.txt")
-                np.savetxt(out_filename, chunk, delimiter='\t')
+                save_b_atomic(out_filename,chunk,(target_T,K_actual))
                 print(f"Saved chunk: {out_filename} (Shape: {chunk.shape})")
-                
-                # 截取掉已经保存的部分，保留剩余数据进入下一个文件
+
                 combined = combined[target_T:, :]
-            
-            # 更新缓存，等待加载下一个文件
+
             buffer = [combined] if combined.shape[0] > 0 else []
             
         file_idx += 1
+
+    metadata_tmp = metadata_path + ".tmp"
+    def sha(path):
+        value=hashlib.sha256()
+        with open(path,'rb') as stream:
+            for chunk in iter(lambda:stream.read(1024*1024),b''):value.update(chunk)
+        return value.hexdigest()
+    sampling_metadata['outputs_sha256']={name:sha(os.path.join(output_dir,name)) for name in os.listdir(output_dir) if name.endswith('.txt')}
+    sampling_metadata['hmmdefs_sha256']=sha(ihmmfname)
+    sampling_metadata['source_mfc_sha256']={os.path.abspath(exporter.resolve_input_path(line)):sha(exporter.resolve_input_path(line)) for line in files}
+    with open(metadata_tmp, "w", encoding="utf-8") as f:
+        json.dump(sampling_metadata, f, indent=2, ensure_ascii=False, default=json_numpy_default)
+    os.replace(metadata_tmp, metadata_path)
 
     print(">>> Done.")
 
@@ -588,7 +657,7 @@ if __name__ == "__main__":
     parser.add_argument('input_hmm_fname', help='Path to the HMMdefs file.')
     parser.add_argument('--K', type=int, default=None, dest='target_K',
                         help='Target state space size for state sampling.')
-    # ============ 新增参数 T 和 N ============
+                                          
     parser.add_argument('--T', type=int, default=512, help='Sequence length for output B matrices.')
     parser.add_argument('--N', type=int, default=10, help='Total number of truncated B files to output.')
     parser.add_argument('--sample-mode', choices=['snowball', 'connected'], default='snowball',
